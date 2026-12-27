@@ -93,4 +93,26 @@ eq(tierOf("without spoiling anything, the next arc is going to be great for ever
   eq(plan.durationMs, S.FALLBACK_DURATIONS[SLOW], "the tier's fallback duration fills in")
 }
 
+// Compare the short circuit against full Jaccard, including exactly 4/5,
+// partial overlaps, blank bodies, and ring turnover.
+{
+  const scorer = fresh()
+  const recent = []
+  for (let i = 0; i < 260; i++) {
+    const text = ["abcdef", "abcde", "abcd", "👏", "測定用"][i] ??
+      ("配信" + (i % 17) + "abc".repeat(i % 6) + (i % 31))
+    const { body, units } = S.measureComment(text)
+    const chars = [...body]
+    const grams = new Set(chars.length === 1 ? chars : chars.slice(1).map((c, j) => chars[j] + c))
+    const copy = recent.some(other => {
+      const matches = [...grams].filter(g => other.has(g)).length
+      return matches / (grams.size + other.size - matches) >= 0.8
+    })
+    eq(scorer.score(text).reasons.includes("copy"), copy, `copy decision ${i}`)
+    eq(S.visibleLength(text), units, `length ${i}`)
+    if (grams.size) recent.push(grams)
+    if (recent.length > 64) recent.shift()
+  }
+}
+
 console.log(`scoring ok (${assertions} assertions)`)

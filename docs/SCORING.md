@@ -41,10 +41,10 @@ The checks run top to bottom; the first one that matches decides the tier.
 
 The tier sets the speed.
 
-- **Tier time**: The settings "Fast / Normal / Slow tier time" hold one time per tier (defaults 3 s, 4 s and 5 s, divided by the scroll speed %). It is how long a comment's head takes to cross the player. Every comment in a tier moves at the same speed, so a long comment is not faster than a short one; it simply stays on screen longer.
-- **Vary speed by length** (on by default): lengthens the time for long comments and shortens it a little for short ones: 0.8× to 1.45× at a "Length speed strength" of 100%, about 0.93× to 1.16× at the default 35%. Length here counts each emoji once.
+- **Tier time** sets how long the leading edge takes to cross the player. Divide the fast, normal or slow time (3.5 s, 4 s or 5 s) by the speed setting (default 1.1×).
+- **Vary speed by length** gives longer comments a little more time. It multiplies the duration by 0.8–1.45 at 100% strength or 0.96–1.09 at the default 20%. Each emoji counts once.
 - **Fixed rules**: Super Chats get 1.3× the time, and membership items always use the fast time.
-- **Lanes**: a comment only enters a lane if it cannot catch up with the comment ahead of it before that one leaves the screen. Faster comments therefore never run into slower ones.
+- **Lane selection** checks whether the next comment would catch up with its predecessor. Wrapped lines reserve adjacent lanes. With all lanes busy, a comment waits up to 250 ms extra before entering. Overlap is possible during sustained overload.
 
 ## 3. Quality and priority
 

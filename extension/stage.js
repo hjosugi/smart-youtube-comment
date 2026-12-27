@@ -9,7 +9,7 @@
   // straight from extension storage.
 
   const PARENT_ORIGIN = "https://www.youtube.com";
-  const { sanitizeRenderPayload } = globalThis.SYCSanitize;
+  const { sanitizeRenderBatch } = globalThis.SYCSanitize;
   const Settings = globalThis.SYCSettings;
 
   // Two renderers share one engine (see danmaku-dom.js): the compositor-driven
@@ -29,15 +29,27 @@
   // whether to swallow a right-click or start a drag.
   let hover = null;
   let hoverState = 0;
-  let probe = 0;
+  // Canvas already samples positions every frame. Compositor animations need
+  // script only when a comment can enter or leave the stationary pointer.
+  let crossingTimer = 0;
+  let crossingFrame = 0;
   const reportHover = () => {
-    probe = 0;
-    const state = hover && overlay ? overlay.hitState(hover.x, hover.y) : 0;
+    if (crossingTimer) clearTimeout(crossingTimer);
+    if (crossingFrame) cancelAnimationFrame(crossingFrame);
+    crossingTimer = crossingFrame = 0;
+    const now = performance.now();
+    const state = hover && overlay ? overlay.hitState(hover.x, hover.y, now) : 0;
     if (state !== hoverState) {
       hoverState = state;
       post({ type: "hit", state });
     }
-    if (hover) probe = requestAnimationFrame(reportHover);
+    if (!hover || !overlay?.running || !overlay.cfg.pinComments) return;
+    const delay = overlay.nextHitChangeMs?.(hover.x, hover.y, now);
+    if (!Number.isFinite(delay)) return;
+    // The timer normally lands just past the edge. Only request a frame if
+    // the animation clock has yet to reach it (e.g. a pending animation).
+    if (delay < 1) crossingFrame = requestAnimationFrame(reportHover);
+    else crossingTimer = setTimeout(reportHover, Math.ceil(delay));
   };
 
   // Right-click menu: "select" picks the comment under the cursor and holds it
@@ -71,11 +83,11 @@
     if (!overlay) return;
     switch (message?.type) {
       case "push": {
-        const payload = sanitizeRenderPayload(message.payload);
-        if (payload) overlay.push(payload);
-        break;
+        for (const payload of sanitizeRenderBatch(message.payloads)) overlay.push(payload);
+        return; // the renderer reports the change when it admits the comment
       }
       case "clear":
+        selected = null;
         overlay.clear();
         break;
       case "start":
@@ -88,7 +100,7 @@
         break;
       case "hover":
         hover = point(message);
-        if (!probe) reportHover();
+        overlay.onSceneChange = hover ? reportHover : null;
         break;
       case "select": {
         if (selected?.held) overlay.setPinned(selected.sprite, false);
@@ -122,6 +134,7 @@
         overlay.dragEnd();
         break;
     }
+    reportHover();
   };
 
   // Any script on the YouTube page can post to this window: it shares the
@@ -143,16 +156,18 @@
     const wanted = settings.renderer === "canvas" ? "canvas" : "compositor";
     if (wanted === renderer) {
       overlay.setConfig(config);
+      reportHover();
       return;
     }
     overlay?.detach();
     selected = null;
-    hoverState = 0;
     renderer = wanted;
     overlay = wanted === "canvas" ? new DanmakuOverlay(config) : new CompositorOverlay(config);
+    overlay.onSceneChange = hover ? reportHover : null;
     globalThis.__sycOverlay = overlay; // exposed for debugging / e2e perf checks
     overlay.attach(stageEl);
     if (stopped) overlay.stop();
+    reportHover();
   };
   Settings.onChange(apply);
   Settings.load().then((settings) => {

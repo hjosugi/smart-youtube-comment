@@ -104,10 +104,32 @@ assert.equal(
 assert.equal(typeof sandbox.listener, "function")
 assert.equal(typeof sandbox.commandListener, "function")
 
+{
+  const sent = []
+  sandbox.chrome.tabs.sendMessage = (...args) => sent.push(args)
+  const sender = { tab: { id: 42 }, url: "https://www.youtube.com/live_chat" }
+  const relay = (payloads, from = sender) =>
+    sandbox.listener({ type: "smart-comment:chat-batch", payloads }, from)
+  relay([{ text: "hi" }], { ...sender, url: "https://example.org/" })
+  relay([])
+  relay(null)
+  relay([{}, { text: " " }])
+  relay(Array(25).fill({ text: "too many" }))
+  assert.equal(sent.length, 0)
+  relay([{ text: " a  b " }, null, { text: "c", score: 10 }])
+  assert.equal(sent.length, 1)
+  const [tab, message, options] = sent[0]
+  assert.equal(tab, 42)
+  assert.equal(options.frameId, 0)
+  assert.equal(message.type, "smart-comment:render-batch")
+  assert.deepEqual(Array.from(message.payloads, p => p.text), ["a b", "c"])
+  assert.equal(message.payloads[1].score, 1)
+}
+
 await helpers.toggleOverlaySetting()
 assert.equal(syncData.get("syc:settings").enabled, false)
 await sandbox.commandListener("toggle-overlay")
 await new Promise(done => setTimeout(done, 0))
 assert.equal(syncData.get("syc:settings").enabled, true)
 
-console.log("background ok (26 assertions)")
+console.log("background ok (33 assertions)")

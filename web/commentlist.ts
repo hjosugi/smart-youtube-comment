@@ -79,6 +79,26 @@ export const createCommentList = (root, actions: any = {}) => {
     row.append(actionPanel)
   }
 
+  // Share the handlers across the feed. A long press can outlive the row
+  // that started it when the list is trimmed during a burst.
+  const messagesByRow = new WeakMap()
+  let pressTimer: ReturnType<typeof setTimeout> | undefined
+  const cancelPress = () => {
+    clearTimeout(pressTimer)
+    pressTimer = undefined
+  }
+  const startPress = e => {
+    cancelPress()
+    const row = e.currentTarget
+    pressTimer = setTimeout(() => {
+      if (row.parentNode === list) showActions(row, messagesByRow.get(row))
+    }, 550)
+  }
+  const openMenu = e => {
+    cancelPress()
+    e.preventDefault()
+    showActions(e.currentTarget, messagesByRow.get(e.currentTarget))
+  }
   const renderRow = m => {
     const row = el("div", { className: m.kind === "paid" ? "clist-row paid" : "clist-row" })
     if (m.kind === "paid" && m.paidColor) row.style.setProperty("--syc-paid-color", m.paidColor)
@@ -89,22 +109,12 @@ export const createCommentList = (root, actions: any = {}) => {
       row.append(el("span", { className: "clist-amount", textContent: m.amount }))
     }
     row.append(renderText(m))
-    let pressTimer: any = null
-    const cancelPress = () => {
-      clearTimeout(pressTimer)
-      pressTimer = null
-    }
-    row.addEventListener("pointerdown", () => {
-      cancelPress()
-      pressTimer = setTimeout(() => showActions(row, m), 550)
-    })
+    messagesByRow.set(row, m)
+    row.addEventListener("pointerdown", startPress)
     row.addEventListener("pointerup", cancelPress)
     row.addEventListener("pointercancel", cancelPress)
     row.addEventListener("pointerleave", cancelPress)
-    row.addEventListener("contextmenu", e => {
-      e.preventDefault()
-      showActions(row, m)
-    })
+    row.addEventListener("contextmenu", openMenu)
     return row
   }
 
@@ -114,26 +124,41 @@ export const createCommentList = (root, actions: any = {}) => {
     },
     pushMany(messages) {
       if (!visible || !messages?.length) return
-      const rows = messages.filter(m => m?.text).map(renderRow)
-      if (!rows.length) return
+      // Only the last MAX_ROWS valid messages can survive this update.
+      // Avoid creating any nodes, image requests or listeners for the rest.
+      let first = messages.length
+      let count = 0
+      while (first && count < MAX_ROWS) {
+        if (messages[--first]?.text) count++
+      }
+      if (!count) return
       const stick = atBottom()
       const fragment = document.createDocumentFragment()
-      for (const row of rows) fragment.append(row)
-      list.append(fragment)
-      while (list.childElementCount > MAX_ROWS) list.firstChild?.remove()
+      for (let i = first; i < messages.length; i++) {
+        if (messages[i]?.text) fragment.append(renderRow(messages[i]))
+      }
+      if (count === MAX_ROWS) {
+        cancelPress()
+        closeActions()
+        list.replaceChildren(fragment)
+      } else {
+        while (list.childElementCount + count > MAX_ROWS) {
+          if (actionPanel?.parentNode === list.firstChild) closeActions()
+          list.firstChild?.remove()
+        }
+        list.append(fragment)
+      }
       if (stick) list.scrollTop = list.scrollHeight
     },
     clear() {
+      cancelPress()
       closeActions()
       list.replaceChildren()
     },
     setVisible(v) {
       visible = !!v
       list.hidden = !visible
-      if (!visible) {
-        closeActions()
-        list.replaceChildren()
-      }
+      if (!visible) api.clear()
     },
     // test/debug helpers
     get count() {

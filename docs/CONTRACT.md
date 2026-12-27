@@ -5,7 +5,7 @@
 
 This file documents the message and scoring shapes used inside the extension.
 
-Contract version: `2`
+Contract version: `3`
 
 ## Ownership
 
@@ -31,6 +31,17 @@ ChatMessage -> SYCScoring.createFallbackScorer().score(ScoreInput) -> ScoreResul
 
 Do not add a new scorer transport unless it has a measured Chrome/V8 win and the
 contract is updated before both sides depend on it.
+
+## Extension render messages
+
+Each chat DOM notification produces at most one
+`{ type: "smart-comment:chat-batch", payloads: [...] }` after local scoring.
+Send 1–24 ordered render payloads immediately, including an array for one item.
+Omit empty batches. The background forwards `smart-comment:render-batch` to the
+top frame, which sends `push` to the stage with the same array field. Check the
+batch size and validate each payload on receipt at every hop. On-device
+translation delivers single-item arrays as individual translations complete.
+Scoring inputs and outputs and the PWA relay protocol are unchanged.
 
 ## ChatMessage
 

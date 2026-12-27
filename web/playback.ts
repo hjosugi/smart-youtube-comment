@@ -7,7 +7,7 @@ export type Fate = "show" | "skip" | "drop"
 
 interface FateOptions {
   seen: { has: (id: string) => boolean }
-  shouldDrop: (author: string, text: string) => boolean
+  shouldDrop?: (author: string, text: string) => boolean
   leadMs?: number
   lagMs?: number
 }
@@ -20,7 +20,7 @@ interface FateOptions {
 export const makeFate =
   ({ seen, shouldDrop, leadMs = 1500, lagMs = 8000 }: FateOptions) =>
   (m: ChatMessage, now: number): Fate => {
-    if (shouldDrop(m.author, m.text)) return "drop"
+    if (shouldDrop?.(m.author, m.text)) return "drop"
     if (m.offsetMs != null) {
       if (m.offsetMs > now + leadMs) return "skip"
       if (m.offsetMs < now - lagMs) return "drop"

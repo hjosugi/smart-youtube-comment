@@ -7,7 +7,8 @@
     MAX_AUTHOR_LENGTH,
     sanitizeText,
     sanitizeMessageParts,
-    sanitizeRenderPayload
+    sanitizeRenderBatch,
+    MAX_RENDER_BATCH
   } = globalThis.SYCSanitize;
 
   // Localized UI strings (content scripts can use chrome.i18n).
@@ -538,12 +539,21 @@
         hit = 0;
         menuAt = null;
       },
-      push: (payload) => send({ type: "push", payload }),
+      push(payloads) {
+        if (ready) send({ type: "push", payloads });
+        // The pre-connect queue is capped in comments, not batches.
+        else for (const payload of payloads) send({ type: "push", payloads: [payload] });
+      },
       clear: () => send({ type: "clear" }),
       start: () => send({ type: "start" }),
       stop: () => send({ type: "stop" })
     };
   }
+
+  const videoId = () =>
+    new URL(location.href).searchParams.get("v") ||
+    location.pathname.match(/^\/live\/([\w-]{11})/)?.[1] ||
+    "";
 
   // Comments keep flowing while YouTube's chat is closed. Closing it unloads
   // the chat frame, so a hidden chat frame of our own stands in until the chat
@@ -558,10 +568,6 @@
     let known = { id: "", url: "" };
     const watched = new WeakSet();
 
-    const videoId = () =>
-      new URL(location.href).searchParams.get("v") ||
-      location.pathname.match(/^\/live\/([\w-]{11})/)?.[1] ||
-      "";
     const chatShell = () => document.querySelector("ytd-live-chat-frame");
     const remember = (iframe) => {
       try {
@@ -831,11 +837,21 @@
       document.getElementById("syc-layer-css")?.remove();
     };
 
+    // Player and metadata updates also fire during the same video. Only
+    // changing streams invalidates the animation and pending translations.
+    const streamKey = () => videoId() || location.pathname;
+    let stream = streamKey();
+    let generation = 0;
     attach();
     for (const event of ["yt-navigate-finish", "yt-page-data-updated", "yt-player-updated", "popstate"]) {
       const listener = () => {
-        if (event === "yt-navigate-finish") pip?.win.close();
-        overlay.clear();
+        const next = streamKey();
+        if (next !== stream) {
+          stream = next;
+          generation++;
+          pip?.win.close();
+          overlay.clear();
+        }
         observeShell();
         scheduleAttach();
       };
@@ -848,9 +864,13 @@
     });
 
     chrome.runtime.onMessage.addListener((message) => {
-      if (message?.type !== "smart-comment:render-message") return false;
-      const payload = sanitizeRenderPayload(message.payload);
-      if (settings.enabled && payload) pushPayload(payload);
+      if (message?.type !== "smart-comment:render-batch" || !settings.enabled) return false;
+      const payloads = sanitizeRenderBatch(message.payloads);
+      if (!payloads.length) return false;
+      const target = settings.translateTo;
+      const T = globalThis.SYCTranslate;
+      if (!target || !T?.translate) overlay.push(payloads);
+      else for (const payload of payloads) pushTranslated(T, payload, target);
       return false;
     });
 
@@ -862,21 +882,16 @@
     // chat they fall behind: a comment whose translation is not back within
     // TRANSLATE_WAIT_MS is shown as it is, while it is still live, and its
     // translation is cancelled so that it does not hold up the ones after it.
-    const pushPayload = (payload) => {
-      const target = settings.translateTo;
-      const T = globalThis.SYCTranslate;
-      if (!target || !T?.translate) {
-        overlay.push(payload);
-        return;
-      }
+    const pushTranslated = (T, payload, target) => {
+      const started = generation;
       const controller = new AbortController();
       let shown = false;
       const show = (next) => {
         if (shown) return;
         shown = true;
         clearTimeout(timer);
-        if (!settings.enabled || !overlay.attached || settings.translateTo !== target) return;
-        overlay.push(next);
+        if (started !== generation || !settings.enabled || !overlay.attached || settings.translateTo !== target) return;
+        overlay.push([next]);
       };
       const timer = setTimeout(() => {
         controller.abort();
@@ -934,32 +949,45 @@
     let observer = null;
     let observedRoot = null;
 
-    const scan = () => {
-      processChatNodes([...document.querySelectorAll(MESSAGE_SELECTOR)].slice(-80));
-    };
-
+    // Observing #items cannot tell us when #items itself is removed. Watch
+    // direct child changes on its ancestor chain so replacement is handled
+    // immediately, without observing every mutation in the entire document.
+    const parents = new MutationObserver(() => {
+      if (!observedRoot?.isConnected) observe();
+    });
     const observe = () => {
       const root = findChatItemsRoot() || document.documentElement;
       // Re-attach if the chat list was replaced OR the observed node detached —
       // YouTube recreates #items after a while, which would silently stop the feed.
       if (root === observedRoot && observedRoot?.isConnected) return;
       observer?.disconnect();
+      parents.disconnect();
       observedRoot = root;
+      for (let parent = root.parentElement; parent; parent = parent.parentElement) {
+        parents.observe(parent, { childList: true });
+      }
       observer = new MutationObserver(handleMutations);
       observer.observe(root, {
         childList: true,
         characterData: true,
         subtree: true
       });
+      processChatNodes([...document.querySelectorAll(MESSAGE_SELECTOR)].slice(-80));
     };
 
     const handleMutations = (mutations) => {
+      if (observedRoot === document.documentElement && findChatItemsRoot()) {
+        observe();
+        return;
+      }
       const batch = new Set(); // in document order: YouTube appends new messages
       for (const mutation of mutations) {
-        if (mutation.type === "characterData") {
-          const node = mutation.target.parentElement?.closest?.(MESSAGE_SELECTOR);
-          if (node) batch.add(node);
-          continue;
+        // Setting textContent replaces a text node (childList). The row
+        // can have been inserted empty in an earlier task.
+        const target = mutation.type === "characterData" ? mutation.target.parentElement : mutation.target;
+        if (target !== observedRoot) {
+          const row = target?.closest?.(MESSAGE_SELECTOR);
+          if (row) batch.add(row);
         }
         for (const node of mutation.addedNodes) {
           if (!(node instanceof Element)) continue;
@@ -972,17 +1000,16 @@
 
     const start = () => {
       observe();
-      scan();
       const timer = window.setInterval(() => {
         // Cut off from the extension (updated or removed): nothing can be
         // sent any more, so stop watching the chat.
         if (!extensionAlive()) {
           window.clearInterval(timer);
           observer?.disconnect();
+          parents.disconnect();
           return;
         }
-        observe();
-        scan();
+        if (!observedRoot?.isConnected || observedRoot === document.documentElement) observe();
       }, 2500);
     };
 
@@ -1004,7 +1031,7 @@
   // chat loads, after a seek in a replay, or when a background tab is shown
   // again and the chat catches up. Flowing all of it would bury the video under
   // comments that are no longer current, so only its newest few are shown.
-  const LIVE_BATCH_MAX = 24;
+  const LIVE_BATCH_MAX = MAX_RENDER_BATCH;
   const BACKLOG_KEEP = 8;
 
   function processChatNodes(nodes) {
@@ -1017,12 +1044,16 @@
       first = fresh.length - BACKLOG_KEEP;
       for (let i = 0; i < first; i++) processedChatNodes.add(fresh[i]);
     }
-    for (let i = first; i < fresh.length; i++) processChatNode(fresh[i]);
+    const payloads = [];
+    for (let i = first; i < fresh.length; i++) {
+      const payload = processChatNode(fresh[i]);
+      if (payload) payloads.push(payload);
+    }
+    if (payloads.length) safeRuntimeSend({ type: "smart-comment:chat-batch", payloads });
     return fresh.length - first;
   }
 
   function processChatNode(node) {
-    if (!isUserChatMessageNode(node)) return;
     if (processedChatNodes.has(node)) return;
 
     const rawParts = extractMessageParts(node);
@@ -1054,23 +1085,20 @@
     const renderPlan = buildRenderPlan(shownText, result);
     if (!renderPlan) return;
 
-    safeRuntimeSend({
-      type: "smart-comment:chat-message",
-      payload: {
-        text: shownText,
-        parts,
-        author,
-        authorChannelId,
-        kind,
-        authorType,
-        amount: amount || null,
-        paidColor,
-        tier: renderPlan.tier,
-        durationMs: renderPlan.durationMs,
-        score: renderPlan.score,
-        emphasis: renderPlan.emphasis
-      }
-    });
+    return {
+      text: shownText,
+      parts,
+      author,
+      authorChannelId,
+      kind,
+      authorType,
+      amount: amount || null,
+      paidColor,
+      tier: renderPlan.tier,
+      durationMs: renderPlan.durationMs,
+      score: renderPlan.score,
+      emphasis: renderPlan.emphasis
+    };
   }
 
   function extractKind(node) {
@@ -1231,7 +1259,6 @@
       extractAuthorType,
       isOfficialChatText,
       isUserChatMessageNode,
-      processChatNode,
       translatePayload,
       resetProcessedNodes() {
         processedChatNodes = new WeakSet();

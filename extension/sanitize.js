@@ -9,6 +9,7 @@
   const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|gif|jpe?g|webp|avif);base64,[a-z0-9+/=\s]+$/i;
   const MAX_PARTS = 60;
   const MAX_PART_TEXT = 200;
+  const MAX_RENDER_BATCH = 24;
 
   function sanitizeText(value, maxLength) {
     if (typeof value !== "string") return "";
@@ -102,7 +103,14 @@
     return safe;
   }
 
+  function sanitizeRenderBatch(payloads) {
+    if (!Array.isArray(payloads) || payloads.length > MAX_RENDER_BATCH) return [];
+    return payloads.map(sanitizeRenderPayload).filter(Boolean);
+  }
+
   globalThis.SYCSanitize = {
+    MAX_RENDER_BATCH,
+    sanitizeRenderBatch,
     MAX_TEXT_LENGTH,
     MAX_AUTHOR_LENGTH,
     MAX_AMOUNT_LENGTH,

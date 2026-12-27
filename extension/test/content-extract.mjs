@@ -301,20 +301,21 @@ assert.equal(
 assert.equal(helpers.isOfficialChatText({ author: "Alice", text: "normal comment", kind: "text" }), false)
 
 helpers.resetProcessedNodes()
+const processOne = node => helpers.processChatNodes([node])
 const firstAliceMessage = makeChatRenderer({ textValue: "hello world", author: "Alice" })
-await helpers.processChatNode(firstAliceMessage)
+processOne(firstAliceMessage)
 assert.equal(sandbox.sentMessages.length, 1)
-assert.equal(sandbox.sentMessages[0].payload.text, "hello world")
-assert.equal(sandbox.sentMessages[0].payload.author, "Alice")
-assert.equal(sandbox.sentMessages[0].payload.authorType, "normal")
+assert.equal(sandbox.sentMessages[0].payloads[0].text, "hello world")
+assert.equal(sandbox.sentMessages[0].payloads[0].author, "Alice")
+assert.equal(sandbox.sentMessages[0].payloads[0].authorType, "normal")
 
-await helpers.processChatNode(firstAliceMessage)
+processOne(firstAliceMessage)
 assert.equal(sandbox.sentMessages.length, 1)
 
-await helpers.processChatNode(makeChatRenderer({ textValue: "hello world", author: "Alice" }))
+processOne(makeChatRenderer({ textValue: "hello world", author: "Alice" }))
 assert.equal(sandbox.sentMessages.length, 2)
 
-await helpers.processChatNode(makeChatRenderer({
+processOne(makeChatRenderer({
   tag: "yt-live-chat-paid-message-renderer",
   textValue: "great stream",
   author: "Donor",
@@ -322,33 +323,33 @@ await helpers.processChatNode(makeChatRenderer({
   paidColor: "#1565c0",
 }))
 assert.equal(sandbox.sentMessages.length, 3)
-assert.equal(sandbox.sentMessages[2].payload.kind, "paid")
-assert.equal(sandbox.sentMessages[2].payload.amount, "$5.00")
-assert.equal(sandbox.sentMessages[2].payload.paidColor, "#1565c0")
+assert.equal(sandbox.sentMessages[2].payloads[0].kind, "paid")
+assert.equal(sandbox.sentMessages[2].payloads[0].amount, "$5.00")
+assert.equal(sandbox.sentMessages[2].payloads[0].paidColor, "#1565c0")
 
-await helpers.processChatNode(makeChatRenderer({ textValue: "welcome to live chat", author: "Alice" }))
+processOne(makeChatRenderer({ textValue: "welcome to live chat", author: "Alice" }))
 assert.equal(sandbox.sentMessages.length, 4)
 
 helpers.resetProcessedNodes()
-await helpers.processChatNode(makeChatRenderer({
+processOne(makeChatRenderer({
   textValue: `  ${"x".repeat(620)}  `,
   author: "  Bob\nName  ",
 }))
 assert.equal(sandbox.sentMessages.length, 5)
-assert.equal(sandbox.sentMessages[4].payload.text.length, 500)
-assert.equal(sandbox.sentMessages[4].payload.author, "Bob Name")
-assert.equal(sandbox.sentMessages[4].payload.kind, "text")
+assert.equal(sandbox.sentMessages[4].payloads[0].text.length, 500)
+assert.equal(sandbox.sentMessages[4].payloads[0].author, "Bob Name")
+assert.equal(sandbox.sentMessages[4].payloads[0].kind, "text")
 
 {
   helpers.resetProcessedNodes()
-  await helpers.processChatNode(
+  processOne(
     makeChatRenderer({
       textValue: "hi ",
       author: "Alice",
       emoji: { src: "https://yt3.ggpht.com/emoji=s24", alt: ":emoji:" },
     }),
   )
-  const payload = sandbox.sentMessages.at(-1).payload
+  const payload = sandbox.sentMessages.at(-1).payloads[0]
   assert.equal(payload.text, "hi :emoji:")
   assert.equal(payload.parts.length, 2)
   assert.equal(payload.parts[1].u, "https://yt3.ggpht.com/emoji=s24")
@@ -426,16 +427,22 @@ assert.equal(sandbox.sentMessages[4].payload.kind, "text")
   const { helpers: batch, sandbox: box } = loadHelpers()
   const live = Array.from({ length: batch.LIVE_BATCH_MAX }, (_, i) => makeChatRenderer({ textValue: `live ${i}` }))
   assert.equal(batch.processChatNodes(live), batch.LIVE_BATCH_MAX)
-  assert.equal(box.sentMessages.length, batch.LIVE_BATCH_MAX)
+  assert.equal(box.sentMessages.length, 1)
+  assert.equal(box.sentMessages[0].type, "smart-comment:chat-batch")
+  assert.deepEqual(
+    Array.from(box.sentMessages[0].payloads, p => p.text),
+    live.map((_, i) => `live ${i}`),
+  )
 
   // A bigger one is a backlog (chat history on load, a seek, a background tab
   // catching up): only its newest few are shown, and the rest never come back.
   box.sentMessages.length = 0
   const backlog = Array.from({ length: 200 }, (_, i) => makeChatRenderer({ textValue: `old ${i}` }))
   assert.equal(batch.processChatNodes(backlog), batch.BACKLOG_KEEP)
-  assert.equal(box.sentMessages.length, batch.BACKLOG_KEEP)
-  assert.equal(box.sentMessages[0].payload.text, `old ${200 - batch.BACKLOG_KEEP}`)
-  assert.equal(box.sentMessages.at(-1).payload.text, "old 199")
+  assert.equal(box.sentMessages.length, 1)
+  assert.equal(box.sentMessages[0].payloads.length, batch.BACKLOG_KEEP)
+  assert.equal(box.sentMessages[0].payloads[0].text, `old ${200 - batch.BACKLOG_KEEP}`)
+  assert.equal(box.sentMessages[0].payloads.at(-1).text, "old 199")
   box.sentMessages.length = 0
   assert.equal(batch.processChatNodes(backlog), 0, "a rescan must not replay the skipped backlog")
   assert.equal(box.sentMessages.length, 0)
@@ -443,7 +450,7 @@ assert.equal(sandbox.sentMessages[4].payload.kind, "text")
   // Already-seen nodes do not count toward the batch size.
   const next = [...backlog, makeChatRenderer({ textValue: "new one" })]
   assert.equal(batch.processChatNodes(next), 1)
-  assert.equal(box.sentMessages.at(-1).payload.text, "new one")
+  assert.equal(box.sentMessages.at(-1).payloads[0].text, "new one")
 }
 
-console.log("content-extract ok (77 assertions)")
+console.log("content-extract ok (80 assertions)")

@@ -65,7 +65,7 @@ overlay either.
 ```text
 /live_chat iframe  (content.js, initChatExtractor)
   MutationObserver on yt-live-chat-item-list-renderer #items
-  + scan() every 2.5 s: re-attach if YouTube replaced #items, re-read the last 80 nodes
+  + watch ancestors for removal of #items, re-attach and read up to 80 recent nodes
         |
   processChatNodes(batch)   a batch of more than 24 new messages is a backlog:
         |                   only its newest 8 go on (see "Backlog" below)
@@ -76,19 +76,19 @@ overlay either.
     isOfficialChatText      drop YouTube's own welcome/guideline lines
     SYCFilter.apply         NG lists: drop, or censor/replace the text
     scorer.score -> buildRenderPlan
-        |  chrome.runtime.sendMessage({ type: "smart-comment:chat-message" })
+        |  chrome.runtime.sendMessage({ type: "smart-comment:chat-batch", payloads })
         v
 background.js
-    sender must be a tab on www.youtube.com; sanitizeRenderPayload
-        |  chrome.tabs.sendMessage(tabId, { type: "smart-comment:render-message" }, { frameId: 0 })
+    sender must be a tab on www.youtube.com; sanitizeRenderBatch
+        |  chrome.tabs.sendMessage(tabId, { type: "smart-comment:render-batch", payloads }, { frameId: 0 })
         v
 top frame  (content.js, initRenderer)
-    sanitizeRenderPayload; optional on-device translation (translate.js)
-        |  stage.push -> port.postMessage({ type: "push" }) over the MessageChannel
+    sanitizeRenderBatch; optional on-device translation (translate.js)
+        |  stage.push -> port.postMessage({ type: "push", payloads }) over the MessageChannel
         |  handed to the stage frame when it loaded
         v
 stage.html  (stage.js)
-    reads only that port; sanitizeRenderPayload
+    reads only that port; sanitizeRenderBatch
     overlay.push -> one element per comment, moved by the compositor
                     (CompositorOverlay), or canvas (DanmakuOverlay)
 ```
@@ -115,7 +115,11 @@ Details:
 
 - **Duplicates.** `processedChatNodes` (a `WeakSet`) remembers each processed
   node. A node is only marked once it has text, so a placeholder that YouTube
-  fills in later is picked up through the `characterData` mutation.
+  fills in later is picked up through either a `characterData` change or
+  replacement of a text node. A separate observer watches direct children of
+  the list's ancestors. A 2.5 s health check recovers a missing list without
+  rescanning an attached list. Player updates keep current comments until the
+  video changes.
 - **Backlog.** Live chat adds a few messages at a time. When more than 24 new
   messages arrive in one batch, YouTube is replaying history: the messages it
   renders when the chat loads, after a seek in a replay, or when a background
@@ -140,7 +144,7 @@ Code map:
 | File | Function | Role |
 | --- | --- | --- |
 | `extension/manifest.json` | `content_scripts` | which scripts run in which frames |
-| `extension/content.js` | `initChatExtractor`, `findChatItemsRoot` | observer and periodic re-attach |
+| `extension/content.js` | `initChatExtractor`, `findChatItemsRoot` | list observation and reattachment |
 | | `processChatNode`, `isUserChatMessageNode`, `isOfficialChatText` | one node to one payload |
 | | `extractMessageParts`, `extractAuthorType`, `extractAmount`, `extractPaidColor`, `extractAuthorChannelId` | DOM readers |
 | | `safeRuntimeSend` | chat frame to background |
@@ -148,7 +152,7 @@ Code map:
 | | `initRenderer`, `createStage` | top frame: toggle button, stage frame, pointer input, PiP |
 | `extension/background.js` | `onMessage` listener, `isAllowedSender` | chat frame to top frame relay |
 | `extension/stage.js` | `connect` listener, `handle` | stage side: push, clear, start/stop, hit test, pin, hide user |
-| `extension/sanitize.js` | `sanitizeRenderPayload`, `sanitizeMessageParts` | payload and emoji URL validation |
+| `extension/sanitize.js` | `sanitizeRenderBatch`, `sanitizeMessageParts` | payload and emoji URL validation |
 | `extension/filter.js` | `SYCFilter.apply` | NG users, channels, words, regexes |
 | `extension/scoring.js` | `createFallbackScorer`, `buildRenderPlan` | tier and priority ([docs/SCORING.md](docs/SCORING.md)) |
 | `extension/danmaku.js` | `DanmakuOverlay` | queue, admission, lanes, pinning; canvas renderer |
@@ -187,10 +191,10 @@ routine 0.5 s tasks; in the stage it has its own process and frame clock (see
 - Two renderers share one engine. `CompositorOverlay` (`danmaku-dom.js`, the
   default) makes each comment an element and moves it with a transform
   animation that Chrome's compositor runs without script. The main thread
-  only adds and removes elements, and does so in batches: a comment enters
-  250 ms after it arrived, comments of one such window are added in a single
-  frame (each starting far enough off-stage to keep its own entry time), and
-  that frame also removes the comments that have left. `DanmakuOverlay`
+  groups arrivals for 100 ms, rising to 250 ms on a busy stage. Simultaneous arrivals start at different
+  distances off-stage. A slow batch continues on the next frame. With a
+  stationary pointer the stage predicts the next edge crossing to avoid
+  running a hit test every frame. `DanmakuOverlay`
   (`danmaku.js`) redraws every comment on a canvas each frame from shared
   sprite-atlas pages; it handles far more comments at once and is selected
   with the "Renderer" setting. Why the default changed, with measurements, is

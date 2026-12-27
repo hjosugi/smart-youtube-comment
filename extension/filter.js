@@ -207,6 +207,7 @@
     const original = String(text || "");
     if (channelSet.size && channelSet.has(normChannelId(channelId))) return { drop: true, text: original };
     if (userSet.size && userSet.has(norm(author))) return { drop: true, text: original };
+    if (!automaton && !regexRules.length) return { drop: false, text: original };
     const normalizedText = norm(original);
     const hit =
       (automaton && automatonMatches(automaton, normalizedText)) ||

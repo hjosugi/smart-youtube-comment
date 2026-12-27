@@ -49,8 +49,9 @@ www.youtube.com/watch?v=…  (トップフレーム)    content.js -> initRender
 ```text
 /live_chat iframe  (content.js, initChatExtractor)
   yt-live-chat-item-list-renderer #items を MutationObserver で監視
-  + 2.5 秒ごとの scan(): #items が作り直されていれば付け直し、末尾 80 件を読み直す
+  + 祖先の直下で #items の取り外しを検出し、監視を付け直して末尾 80 件までを読み取る
         |
+  processChatNodes(batch)   新着が24件を超えたら直近8件に絞る
   processChatNode(node)
     isUserChatMessageNode   バナー・ティッカー・固定メッセージ・削除済みを除外
     extractMessageParts     テキストとカスタム絵文字 <img> を parts に分解
@@ -58,18 +59,18 @@ www.youtube.com/watch?v=…  (トップフレーム)    content.js -> initRender
     isOfficialChatText      YouTube 自身の案内文を除外
     SYCFilter.apply         NG リスト: 除外、または伏せ字/置換
     scorer.score -> buildRenderPlan
-        |  chrome.runtime.sendMessage({ type: "smart-comment:chat-message" })
+        |  chrome.runtime.sendMessage({ type: "smart-comment:chat-batch", payloads })
         v
 background.js
-    送信元が www.youtube.com のタブか確認; sanitizeRenderPayload
-        |  chrome.tabs.sendMessage(tabId, { type: "smart-comment:render-message" }, { frameId: 0 })
+    送信元が www.youtube.com のタブか確認; sanitizeRenderBatch
+        |  chrome.tabs.sendMessage(tabId, { type: "smart-comment:render-batch", payloads }, { frameId: 0 })
         v
 トップフレーム  (content.js, initRenderer)
-    sanitizeRenderPayload; 端末内翻訳(任意、translate.js)
-        |  stage.push -> postMessage({ type: "push" }) をステージへ
+    sanitizeRenderBatch; 端末内翻訳(任意、translate.js)
+        |  stage.push -> postMessage({ type: "push", payloads }) をステージへ
         v
 stage.html  (stage.js)
-    event.source と origin を確認; sanitizeRenderPayload
+    event.source と origin を確認; sanitizeRenderBatch
     overlay.push -> コメント1件=1要素、コンポジターが移動(CompositorOverlay)
                     または canvas(DanmakuOverlay)
 ```
@@ -93,7 +94,7 @@ stage.html  (stage.js)
 
 補足:
 
-- **重複.** 処理済みノードは `processedChatNodes`(`WeakSet`)が覚えます。テキストが入ってから初めて記録するので、YouTube が後から中身を埋めるプレースホルダも `characterData` の変化で拾えます。
+- **重複.** 処理済みノードは `processedChatNodes`(`WeakSet`)が覚えます。テキストが入ってから初めて記録するので、YouTube が後から中身を埋めるプレースホルダも `characterData` の変化やテキストノードの置き換えで拾えます。2.5 秒ごとの確認は監視先を失った場合の復旧用です。同じ動画でプレイヤーの情報が更新されても、流れているコメントは維持します。
 - **チャット iframe の中だけで監視する理由.** 視聴ページ全体を監視するとカクつきの原因になっていました。トップフレームにはチャットのノードがありません。
 - **チャットを閉じたとき.** YouTube はチャットを閉じると iframe を破棄します。そこで `createChatSource()` が 1×1 の不可視 iframe を追加します。URL は YouTube の iframe が最後に表示していたもの(リプレイは continuation が必要なため)、チャットを閉じた状態で開いたライブなら `/live_chat?is_popout=1&v=<id>` です。リプレイでは動画の `timeupdate` を、YouTube のページが自分のチャット iframe に送るのと同じ `yt-player-video-progress` メッセージとして転送します。`ytd-live-chat-frame` の `collapsed` 属性を見る `MutationObserver` が代役を出し入れします。
 - **「デフォルトのチャットを隠す」.** この設定は CSS で YouTube のチャットを 1px に縮めるだけです。iframe は読み込まれたままなので、抽出は続きます。
@@ -103,7 +104,7 @@ stage.html  (stage.js)
 | ファイル | 関数 | 役割 |
 | --- | --- | --- |
 | `extension/manifest.json` | `content_scripts` | どのフレームで何を動かすか |
-| `extension/content.js` | `initChatExtractor`, `findChatItemsRoot` | 監視と定期的な付け直し |
+| `extension/content.js` | `initChatExtractor`, `findChatItemsRoot` | 監視と取り外し時の付け直し |
 | | `processChatNode`, `isUserChatMessageNode`, `isOfficialChatText` | ノード 1 件からペイロード 1 件へ |
 | | `extractMessageParts`, `extractAuthorType`, `extractAmount`, `extractPaidColor`, `extractAuthorChannelId` | DOM の読み取り |
 | | `safeRuntimeSend` | チャット iframe から background へ |
@@ -111,7 +112,7 @@ stage.html  (stage.js)
 | | `initRenderer`, `createStage` | トップフレーム: トグルボタン、ステージ、ポインタ入力、PiP |
 | `extension/background.js` | `onMessage` リスナー, `isAllowedSender` | チャット iframe からトップフレームへの中継 |
 | `extension/stage.js` | `message` リスナー | ステージ側: push、clear、start/stop、当たり判定、ピン留め、ユーザー非表示 |
-| `extension/sanitize.js` | `sanitizeRenderPayload`, `sanitizeMessageParts` | ペイロードと絵文字 URL の検証 |
+| `extension/sanitize.js` | `sanitizeRenderBatch`, `sanitizeMessageParts` | ペイロードと絵文字 URL の検証 |
 | `extension/filter.js` | `SYCFilter.apply` | NG ユーザー・チャンネル・語句・正規表現 |
 | `extension/scoring.js` | `createFallbackScorer`, `buildRenderPlan` | 段と優先度([docs/SCORING.ja.md](docs/SCORING.ja.md)) |
 | `extension/danmaku.js` | `DanmakuOverlay` | キュー、採用判定、レーン、ピン留め。canvas レンダラー |
@@ -124,7 +125,7 @@ stage.html  (stage.js)
 - ステージは設定を `chrome.storage` から直接読みます(`SYCSettings.load` / `onChange`)。トップフレームが送るのはコメントとポインタ入力だけです。
 - ステージはポインタイベントを受けません。トップフレームがプレイヤー上でイベントを(キャプチャフェーズで)受け、`hover` / `select` / `drag*` を送り、ステージがポインタの下に何があるかを返します。右クリックメニューはページ側で DOM API と `textContent` だけで組み立てます。「このユーザーを非表示」はステージが投稿者を NG リストへ書き込み、チャット iframe の `SYCFilter` がストレージの変更を受けて以後そのユーザーを除外します。
 - ピクチャーインピクチャー(ベータ)は `<video>` 要素を Document Picture-in-Picture のウィンドウへ移し、そこに専用のステージを置きます。このためステージは `parent.opener` からのメッセージも受け付けます。
-- 2 つのレンダラーが 1 つのエンジンを共有します。`CompositorOverlay`(`danmaku-dom.js`、既定)はコメントを 1 件ずつ要素にし、Chrome のコンポジターがスクリプトなしで実行する transform アニメーションで動かします。メインスレッドがするのは要素の追加と削除だけで、それもまとめて行います。コメントは届いてから 250 ms 後に画面へ入り、同じ区間に届いたコメントは 1 回のフレームで追加され(それぞれ自分の入場時刻を保てるだけ画面外の遠くから出発します)、画面を出たコメントもそのフレームで削除されます。`DanmakuOverlay`(`danmaku.js`)は共有のスプライトアトラスから全コメントを毎フレーム canvas に描き直します。同時に扱える数はこちらがはるかに多く、「描画方式」設定で選びます。既定を変えた理由と計測は [docs/PERFORMANCE.ja.md](docs/PERFORMANCE.ja.md) の「コンポジターレンダラー」にあります。
+- 2 つのレンダラーが 1 つのエンジンを共有します。`CompositorOverlay`(`danmaku-dom.js`、既定)はコメントを 1 件ずつ要素にし、Chrome のコンポジターがスクリプトなしで実行する transform アニメーションで動かします。メインスレッドは通常 100 ms、混雑時は 250 ms 分の新着をまとめ、同時に届いた分は画面外での開始位置をずらします。時間がかかるときは次のフレームで続きを処理します。ポインターが止まっている間は次にコメントの端が通過する時刻を計算し、毎フレームの当たり判定を省きます。`DanmakuOverlay`(`danmaku.js`)は共有のスプライトアトラスから全コメントを毎フレーム canvas に描き直します。同時に扱える数はこちらがはるかに多く、「描画方式」設定で選びます。既定を変えた理由と計測は [docs/PERFORMANCE.ja.md](docs/PERFORMANCE.ja.md) の「コンポジターレンダラー」にあります。
 - コメントはライブ扱いです。フレームを生成していない間(背面のタブ、画面外にスクロールしたプレイヤー、「動画停止中はコメントも止める」での停止中)、`push()` はコメントを受け付けません。待ち行列で 2 秒を超えて待ったコメントは捨て、フレームが再開した時点で残っていた分も破棄します。背面で溜まって、戻ったときに動画を埋め尽くすことはありません。
 - バックログ。ライブチャットが一度に追加するのは数件です。1 回のまとまりで 24 件を超える新着があれば、それは YouTube が履歴を流し直しています(チャット読み込み時の履歴、リプレイのシーク後、背面のタブを表示し直したときの追いつき)。そのまとまりは最新の 8 件だけを流し、残りは処理済みにします(`processChatNodes`)。
 

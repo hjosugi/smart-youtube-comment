@@ -127,10 +127,10 @@ The first rule that matches wins.
 | 5 | weight of 24 or more | slow | explanations, questions |
 | 6 | everything else | normal | `おつかれさまです`, `what song is this` |
 
-Each tier has a time: how long a comment's head takes to cross the player
-(defaults 3 s fast, 4 s normal, 5 s slow, divided by the scroll speed setting).
-Comments in one tier move at the same speed whatever their length; a long one
-simply stays on screen longer.
+The leading edge takes a base 3.5 s, 4 s or 5 s to cross the player for the
+fast, normal or slow tier. Divide by the scroll speed (default 1.1×).
+The optional length adjustment gives longer comments a little more time.
+See the [motion comparison](docs/PERFORMANCE.md#reading-moving-comments-in-044).
 
 ### Step 3: quality, emphasis, priority
 

@@ -264,6 +264,28 @@ for (const name of ["DanmakuOverlay", "CompositorOverlay"]) {
   }
 }
 
+{
+  const env = makeEnv()
+  const overlay = new env.SYCDanmaku.DanmakuOverlay({ dpr: 1, dedup: false })
+  overlay.attach(env.makeElement("div"))
+  env.frame()
+  env.frame()
+  equal(env.pendingFrames(), 0, "canvas: no idle frame loop")
+  env.advance(8000)
+  equal(overlay.push(payload("first after silence")), true, "canvas: silence is not a stall")
+  overlay.push(payload("second"))
+  equal(env.frame(), 1, "canvas: a burst wakes one frame")
+  equal(overlay.active.length, 2, "canvas: fresh comments appear on the first frame")
+  overlay.clear()
+  env.frame()
+  env.frame()
+  overlay.push(payload("hidden"))
+  env.frame(800)
+  equal(overlay.active.length, 0, "canvas: a stalled wake discards the hidden backlog")
+  overlay.setConfig({ debugHud: true })
+  equal(env.pendingFrames(), 1, "canvas: the HUD can wake an empty canvas")
+}
+
 // --- compositor renderer -----------------------------------------------------
 
 const xOf = transform => Number(/^translate\((-?[\d.e+-]+)px/.exec(transform)[1])
@@ -289,10 +311,10 @@ const SLACK_PX = 8
   overlay.push(payload("hello world"))
   equal(env.pendingTimers(), 1, "compositor: a comment schedules a batch")
   equal(env.pendingFrames(), 0, "compositor: not a frame of its own")
-  env.advance(100)
+  env.advance(40)
   overlay.push(payload("second"))
   equal(env.pendingTimers(), 1, "compositor: a comment arriving meanwhile joins that batch")
-  equal(env.frame(150), 1, "compositor: the batch runs in one frame")
+  equal(env.frame(60), 1, "compositor: the batch runs in one frame after 100 ms")
   equal(overlay.active.length, 2, "compositor: which admits both comments")
   equal(layer.children.length, 2, "compositor: as one element each on the layer")
   equal(env.pendingFrames() + env.pendingTimers(), 0, "compositor: and nothing stays scheduled afterwards")
@@ -316,14 +338,14 @@ const SLACK_PX = 8
   ok(near(xOf(anim.keyframes[1].transform), -sprite.w - SLACK_PX - speed * LINGER_MS), "compositor: at the same speed")
 
   // Each comment enters one batch window after it arrived: the second came
-  // 100 ms after the first, so it starts that much farther off-stage.
-  ok(near(xOf(anim2.keyframes[0].transform), overlay.w + second.vx * 100), "compositor: a later comment of the batch starts farther back")
-  ok(near(second.doneMs, 100 + (overlay.w + second.w + SLACK_PX) / second.vx), "compositor: and so enters, and leaves, that much later")
-  anim2.currentTime = 100
+  // 40 ms after the first, so it starts that much farther off-stage.
+  ok(near(xOf(anim2.keyframes[0].transform), overlay.w + second.vx * 40), "compositor: a later comment of the batch starts farther back")
+  ok(near(second.doneMs, 40 + (overlay.w + second.w + SLACK_PX) / second.vx), "compositor: and so enters, and leaves, that much later")
+  anim2.currentTime = 40
   ok(near(overlay._spriteX(second), overlay.w), "compositor: it reaches the edge exactly when it is due")
   ok(second.y > sprite.y, "compositor: the first has not cleared the edge by then, so it takes the next lane")
   ok(
-    near(overlay.lanes[1], env.now + 100 + (second.w + overlay.gap) / second.vx),
+    near(overlay.lanes[1], env.now + 40 + (second.w + overlay.gap) / second.vx),
     "compositor: and that lane is booked from when it enters, not from when it was added",
   )
 
@@ -399,7 +421,8 @@ const SLACK_PX = 8
   env.frame(250)
   equal(overlay.active.length, 40, "compositor: one batch adds a bounded number of comments")
   equal(env.pendingTimers(), 1, "compositor: and schedules the next batch for the rest")
-  env.frame(250)
+  equal(env.frame(100), 0, "compositor: a busy stage gives the compositor longer between commits")
+  env.frame(150)
   equal(overlay.active.length, 50, "compositor: which adds them")
   equal(env.pendingFrames() + env.pendingTimers(), 0, "compositor: then the stage is idle again")
 }
@@ -436,6 +459,56 @@ const SLACK_PX = 8
   ok(overlay.dynamicCap > 400, "compositor: the on-screen cap is the setting, not a layer budget")
   overlay.setConfig({ maxActive: 30 })
   equal(overlay.dynamicCap, 30, "compositor: and a low setting is kept")
+}
+
+{
+  const env = makeEnv()
+  const overlay = new env.SYCDanmaku.CompositorOverlay({ rasterBudgetMs: 4, dedup: false })
+  overlay.attach(env.makeElement("div"))
+  env.frame()
+  const prepare = overlay._prepare.bind(overlay)
+  overlay._prepare = (...args) => {
+    env.advance(2)
+    return prepare(...args)
+  }
+  for (let i = 0; i < 5; i++) overlay.push(payload("slow " + i))
+  env.frame(100)
+  equal(overlay.shown, 2, "stop adding elements at the frame budget")
+  equal(env.pendingFrames(), 1, "continue on the next frame")
+  equal(env.pendingTimers(), 0, "the continuation has no extra batch latency")
+  env.frame()
+  equal(overlay.shown, 4, "the next frame has its own budget")
+  env.frame()
+  equal(overlay.shown, 5, "all of the burst was admitted")
+  equal(env.pendingFrames() + env.pendingTimers(), 0, "no polling after the burst")
+}
+
+for (const flowDirection of ["rtl", "ltr"]) {
+  const env = makeEnv()
+  const overlay = new env.SYCDanmaku.CompositorOverlay({ dedup: false, flowDirection })
+  overlay.attach(env.makeElement("div"))
+  env.frame()
+  for (let i = 0; i < 10; i++) overlay.push(payload("same reaction"))
+  env.frame(250)
+  equal(overlay.active.length, 10, "staggering preserves burst size")
+  const leads = overlay.active.map(a => Math.abs(a.x0 - (flowDirection === "rtl" ? overlay.w : -a.w - SLACK_PX)) / a.vx)
+  ok(leads.every((ms, i) => ms < 250 && (!i || ms > leads[i - 1])), "a burst has distinct entry times within the batch window")
+  equal(overlay._widths.size, 1, "identical reactions reuse one width")
+  const a = overlay.active[0]
+  const x = overlay.w / 2
+  const enter = (flowDirection === "rtl" ? x : x + SLACK_PX) / a.vx
+  equal(overlay.nextHitChangeMs(x, 0), Infinity, "no probes away from text")
+  ok(near(overlay.nextHitChangeMs(x, a.y), enter), "predict the leading edge")
+  a.anim.currentTime = enter + 1
+  equal(overlay.hitState(x, a.y), 1, "the point is covered")
+  ok(near(overlay.nextHitChangeMs(x, a.y), a.w / a.vx - 1), "predict the trailing edge")
+  overlay.setPinned(a, true)
+  equal(overlay.nextHitChangeMs(x, a.y), Infinity, "a pinned sprite needs no timer")
+  overlay.setPinned(a, false)
+  a.anim.currentTime = a.doneMs
+  equal(overlay.nextHitChangeMs(x, a.y), Infinity, "ignore sprites already past the cursor")
+  overlay.detach()
+  equal(overlay._widths.size, 0, "detach forgets measured text")
 }
 
 console.log(`extension danmaku ok (${checks} assertions)`)

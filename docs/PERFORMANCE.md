@@ -6,6 +6,143 @@
 The project is JavaScript-only. Scoring is cheap; browser extraction and
 rendering are the practical ceiling.
 
+## Reading moving comments in 0.4.4
+
+Separate a delay in receiving text from a late display update and from a
+video frame that arrives without a fresh comment frame. See the
+[Chromium jank guide](https://chromium.googlesource.com/chromium/src/%2B/main/docs/speed/debug-janks.md)
+and [smoothness metrics](https://web.dev/articles/smoothness).
+Allowing a quarter of the previous timing slack means aiming for zero gaps
+above 1.125 display intervals, or **18.75 ms at 60 Hz**. A missed refresh at
+fixed 60 Hz already takes about 33.3 ms. The 25 ms and 18.75 ms thresholds
+counted the same gaps in these runs.
+
+On 2026-12-27 we ran Brave 158 under Wayland on the internal 1920×1080
+display of a ThinkPad X13 Gen 1 with a Ryzen 5 PRO 4650U. The unpacked
+extension ran over a local 1280×720 video at 60 fps with the pointer over
+the player and 20 simulated comments/s. Each trial warmed up for 5 s and
+recorded for 10 s in new, old, old, new order.
+
+| Metric across two trials per version | 0.4.3 | 0.4.4 |
+|---|---:|---:|
+| Stage gaps over 18.75 ms | 6 | 4 |
+| Display gaps over 18.75 ms | 5 | 2 |
+| Display updates without matching stage feedback | 1 | 2 |
+| Stage p99 per trial, ms | 16.7 / 16.7 | 16.7 / 16.7 |
+| Longest gap per trial, ms | 33.3 / 50 | 70 / 33.3 |
+| Input / dropped during sampling | 400 / 0 | 400 / 0 |
+
+**The zero-gap goal remains open.** The longest gap increased. These short
+samples cannot establish an improvement in stage-only stalls. Two separate
+video-only trials also had two late display updates in 20 s. We count unique
+Chromium `Display::FrameDisplayed` times and match them to the stage
+process's `SubmitCompositorFrameToPresentationCompositorFrame` end times.
+Missing matches suggest holds. This is browser feedback, without direct
+measurement of panel output. Discard runs with insufficient coverage or
+headless rendering for this comparison.
+
+Always committing arrivals every 100 ms gave 12 late stage updates in a
+separate 20 s trial. New arrivals now batch over 100 ms until active layers
+reach twice the lane count, then over 250 ms until they fall to the lane
+count. In-flight layers continue at constant velocity. Canvas sleeps when
+empty. Both engines check placement over consecutive rows for wraps, and
+can wait another 250 ms for an occupied lane. Sustained overload may still
+overlap text.
+
+### Why leave more time to read?
+
+Readers alternate between tracking text and jumping to the next target
+([Valsecchi et al.](https://pubmed.ncbi.nlm.nih.gov/23956456/)).
+[A horizontal scrolling study](https://pubmed.ncbi.nlm.nih.gov/30998066/)
+found reduced rightward preview in English. Japanese studies examined
+[visible character count](https://www.jstage.jst.go.jp/article/jjpsy1926/64/5/64_5_360/_article/-char/ja)
+and [preference, error detection and impressions](https://www.jstage.jst.go.jp/article/jjpsy/81/4/81_4_388/_article/-char/ja/).
+[Frame variation in games](https://web.cs.wpi.edu/~claypool/papers/frame-variation-chi-23/paper.pdf)
+provides indirect motivation to track timing irregularities. These results
+do not establish an optimal comment speed or demonstrate reduced eye strain.
+
+The speed preset now uses 110% instead of 120%, 3.5 s for fast comments
+and 20% strength for length adjustments. Saved preferences remain intact.
+At 1280 px the Chromium 159 renderer produced the following estimates from
+string width and velocity. Whole-line time is the positive part of
+(stage width − text width) / velocity. It excludes occlusion.
+
+| Sample and assigned tier | Pixels per 60 Hz tick | Whole-line time |
+|---|---:|---:|
+| 草, fast | 9.27 → 7.09 | 2.23 → 2.91 s |
+| おつかれさまでした, normal | 6.77 → 6.12 | 2.58 → 2.86 s |
+| この配信の最後にもう一度あの曲を聴けたらうれしいです, slow | 5.13 → 4.74 | 2.08 → 2.25 s |
+
+### Comparing motion techniques
+
+Open [the local comparison](../bench/motion.html) to play, pause or step
+the seven rows. The [midpoint screenshot](motion-comparison.png) shows
+24 px type moving at 360 px/s. CSS linear transforms, [Web Animations](https://www.w3.org/TR/web-animations-1/)
+and scripted transforms each retained 1,682 bright pixels in Chromium and
+1,792 in Brave (red ≥ 230 on black). [CSS steps](https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Easing_functions)
+at 30 positions/s lagged by 6 px at the midpoint. Crossfading two copies
+offset with a 12 px space left zero bright pixels. Additive blending restored
+466 / 536 bright pixels but still doubled the strokes. Canvas moves a cached
+strip. The extension defaults to two transform endpoints for each comment.
+
+The grid models 41 pairs of display and update rates, six widths, four
+font sizes, five speeds, four input rates and three tiers. Of 59,040
+calculated cases, 38,880 alternate intervals, 14,400 repeat positions
+uniformly, and 5,760 advance every tick. With fixed-width glyphs, 4,920
+lines exceed the stage width and 25,584 cases need more lanes than available.
+These categories overlap. At 60 Hz, capping at 50 fps repeats a position on
+ten refreshes each second. At 30 fps the spacing is even but a normal
+1280 px example at 24 px jumps 0.509 em vs 0.254 em at 60 fps.
+
+[Scroll triggers](https://developer.chrome.com/blog/scroll-triggered-animations)
+depend on page movement. [Video callbacks](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback)
+would couple motion to low frame rate content. We schedule remaining render
+work on the next frame. [scheduler.yield](https://developer.chrome.com/blog/use-scheduler-yield)
+can split other long tasks. [Long Animation Frames](https://developer.chrome.com/docs/web-platform/long-animation-frames)
+help diagnose long delays. [Worker animation frames](https://developer.mozilla.org/en-US/docs/Web/API/DedicatedWorkerGlobalScope/requestAnimationFrame),
+OffscreenCanvas and WebGPU still need end-to-end tests including fonts and
+emoji. We also reviewed the placement logic in
+[JP4695583B2](https://patents.google.com/patent/JP4695583B2/ja) and texture
+batching in [CN111586489A](https://patents.google.com/patent/CN111586489A/en)
+as technical references for lanes and atlas rendering.
+
+### Intake and CPU measurements
+
+Replacing the chat list with 13 messages, one populated 80 ms later, took
+738 → 171 ms in Brave and 2,700 → 172 ms in Chromium until all were active.
+These are individual examples sensitive to the old polling phase. The test
+also checks that a player update keeps comments on the same stream and a
+video change clears them.
+
+In headless Chromium 159, retaining 100 high priority comments and rejecting
+500 lower ones took 4.8 → 0.4 ms for the default extension renderer,
+26.6 → 0.4 ms for extension Canvas and 29.4 → 0.3 ms for Web Canvas.
+These are CPU medians over nine runs after warm-up. Including warm-up, the
+renderers prepared 5,000 → 0 rejected comments. Building the newest 200
+of 2,000 Web list rows took 23.6 → 5.3 ms. This isolates processing costs.
+See the [Japanese report](PERFORMANCE.ja.md#流れる文字の読みやすさ) for the full comparison.
+
+### Reproducing the measurements
+
+Use `SYC_SYNTH_RATE=0` for the control, or set `SYC_EXTENSION_DIR` to the previous build’s absolute extension path.
+
+```sh
+npm run build
+node bench/motion-grid.mjs
+node bench/e2e/bursts.mjs
+node bench/e2e/motion.mjs
+SYC_BROWSER=/usr/bin/brave node bench/e2e/motion.mjs
+SYC_EXTENSION_HEADLESS=1 npm run test:ext
+
+work=$(mktemp -d)
+ffmpeg -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=60 -t 5 \
+  -c:v libvpx-vp9 -threads 2 -deadline realtime -cpu-used 8 -b:v 2000k -an "$work/video.webm"
+ffmpeg -loglevel error -stream_loop 3 -i "$work/video.webm" -c copy "$work/long.webm"
+SYC_BROWSER=/usr/bin/brave SYC_WAYLAND=1 SYC_FIXTURE_VIDEO="$work/long.webm" \
+  SYC_HOVER=1 SYC_SECONDS=10 SYC_SETTLE_MS=5000 SYC_HZ=60 SYC_SYNTH_RATE=20 \
+  node bench/real-page-trace.mjs
+```
+
 ## Current Bottleneck
 
 Measure these separately:
@@ -160,7 +297,7 @@ three sources:
   started and restyles every running animation;
 - one when each animation finished, to remove the element.
 
-The DOM is now touched in batches (`BATCH_MS`, 250 ms):
+The following experiment used the fixed 250 ms batches in 0.4.3.
 
 - Every comment enters 250 ms after it arrived. All comments of one window are
   added in a single frame, and each starts as far off-stage as it travels in
@@ -395,30 +532,19 @@ Gotchas:
 
 - `Array.prototype.shift()` on hot queues can move array contents; prefer a head
   index or ring buffer.
-- Text rasterization is more expensive than scoring. `push()` only enqueues; the
-  frame loop rasterizes into a `ready` queue under a hard time budget
-  (`rasterBudgetMs`) before admitting. There are deliberately **no timers on the
-  render thread**: a `setTimeout` slice landing just before a vsync deadline
-  shows up as a periodic "jolt" (an exact-1s worker stats timer produced a
-  ~1 Hz hitch), so rasterization is frame-driven and bounded instead. The budget
-  caps a burst at a few ms, well inside the frame.
+- Canvas checks admission before measuring or rasterizing. It checks
+  `rasterBudgetMs` between comments. A single expensive item can still overrun.
+  The compositor batches arrivals with a timer and commits in a frame.
 - High DPR multiplies bitmap memory and draw/clear work. Keep `renderScalePct`
   and lane geometry honest before adding renderer architecture.
 - Glow/shadow should degrade under load.
 - Lane assignment is currently cheap because lane count is small. If lane count
   grows substantially, use a priority queue over lane free times.
-- Motion uses a **smoothed frame interval** (`frameEMA`, α = 0.1), not the raw
-  rAF delta. A missed vsync has already been shown as a repeated frame;
-  advancing by the raw 33 ms afterwards lands every comment two steps ahead,
-  and that "hold, then double jump" is the judder people see. Smoothing turns
-  each miss into a plain hold; a sustained lower frame rate still converges to
-  real-time speed within ~20 frames, and danmaku is not clock-synced, so the
-  small drift is invisible. Gaps above `LONG_GAP_MS` are a pause (no teleport,
-  no expiry). Keep `LONG_GAP_MS` well above a normal hitch (~500 ms) or the
-  bug returns.
-- Idle frames (no sprites and a clean canvas) skip the full-canvas clear and
-  composite entirely; `_dirty` is forced by `clear()`/`_resize()` so the stale
-  frame is still wiped exactly once.
+- Canvas uses the median of the last five intervals with exponential smoothing
+  (α = 0.1) for motion. The independent `frameEMA` controls load. One or two
+  missed frames do not force a catch-up jump. Gaps over 500 ms pause motion.
+- A clean, empty canvas stops requesting frames until new work arrives.
+  The extension keeps updating while the debug HUD is visible.
 - Do not "adapt" resolution at runtime. An earlier adaptive render scale
   (stepping `dpr` down every ~1.5 s, clearing the raster cache and resizing the
   canvas each step) was itself a periodic jolt source and was removed.

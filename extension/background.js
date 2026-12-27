@@ -1,7 +1,8 @@
 const {
   sanitizeText,
   sanitizeNumber,
-  sanitizeRenderPayload
+  sanitizeRenderPayload,
+  sanitizeRenderBatch
 } = globalThis.SYCSanitize;
 
 // Kept for old development builds without a popup; current releases use popup.html.
@@ -46,17 +47,17 @@ if (globalThis.__SYC_TEST__) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender) => {
-  if (message?.type !== "smart-comment:chat-message") return false;
+  if (message?.type !== "smart-comment:chat-batch") return false;
   if (!isAllowedSender(sender)) return false;
 
-  const payload = sanitizeRenderPayload(message.payload);
-  if (!payload) return false;
+  const payloads = sanitizeRenderBatch(message.payloads);
+  if (!payloads.length) return false;
 
   chrome.tabs.sendMessage(
     sender.tab.id,
     {
-      type: "smart-comment:render-message",
-      payload
+      type: "smart-comment:render-batch",
+      payloads
     },
     { frameId: 0 },
     () => {

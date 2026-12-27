@@ -10,17 +10,10 @@ notes for shape changes.
 
 ## Open
 
-- **A physical monitor.** Every headed run of the compositor renderer so far
-  was in a GNOME remote-desktop session, on a virtual 60 Hz monitor whose
-  clock is irregular; most held frames there belong to that clock (see the section on
-  reading "held" on a remote-desktop display in
-  [PERFORMANCE.md](PERFORMANCE.md)).
-  Repeat `SYC_WAYLAND=1 node bench/real-page-trace.mjs` on a physical panel,
-  ideally also above 60 Hz, and read "held by cause".
-- **`BATCH_MS`.** Batching cut the holds that coincide with a stage main-thread
-  frame from about 12 to about 5 per 12 s; the total did not move in the
-  remote-desktop session. If a physical monitor shows the same, the 250 ms
-  entry latency buys little and can come down.
+- **Frame pacing.** The first local 60 Hz measurements are in
+  [PERFORMANCE.md](PERFORMANCE.md). Repeat on a display above 60 Hz and
+  under sustained load. Track long gaps between fresh frames separately
+  from repeated frames at regular display intervals.
 - **Viewers on a remote desktop.** A dense overlay can exceed what the
   remote-desktop stream carries ("Through a Remote Desktop" in
   [PERFORMANCE.md](PERFORMANCE.md)). The extension cannot detect that; today
@@ -34,9 +27,8 @@ notes for shape changes.
   and compared by cause.
 - **Picture-in-picture on a real display.** Frame pacing of PiP (beta) on a
   real monitor has not been confirmed.
-- **Chat observation when YouTube replaces the chat.** Re-attaching after
-  YouTube recreates `#items`, and the stand-in chat frame used while the chat is
-  closed, have no automated test. Both are checked by hand on a real stream.
+- **Closed chat.** Exercise the stand-in chat frame while the real chat
+  is closed. The extension test covers replacing `#items` in an open chat.
 - **PWA on real devices.** Run the checklist below on the deployed PWA.
 - **Pin and drag in the PWA.** The YouTube iframe owns pointer events there, so
   pinning needs a capture layer first. It works in the extension.
@@ -140,6 +132,12 @@ Stored settings:
   `up` / `relative`); a stored `true` reads as `up`, `false` as `fixed`.
   `relative` treats `fontPx` as the size at a 720 px player and also shrinks the
   text in smaller windows (down to 0.5x).
+
+### Contract v3 migration
+
+Replace single `payload` notifications with `payloads` arrays throughout the
+extension. The extractor, background, top frame and stage ship together.
+Reload existing watch tabs after updating. Stored settings need no migration.
 
 ## Store review
 

@@ -41,8 +41,8 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     simThreshold: 3,      // Hamming distance <= this => near-duplicate
     recentMax: 400,
     lengthSpread: true,   // gently widen scorer timing by length
-    durationScale: 100 / 120, // user speed multiplier (0.5=2x faster .. 2=2x slower)
-    tierDurations: [3000, 4000, 5000],
+    durationScale: 100 / 110, // user speed multiplier (0.5=2x faster .. 2=2x slower)
+    tierDurations: [3500, 4000, 5000],
     opacity: 1,           // global comment opacity (0.2–1.0)
     textColor: "#ffffff", // base comment color for normal authors
     roleColors: true,     // owner/mod/member use role colors; else textColor
@@ -62,7 +62,7 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     showMembership: true,
     roleScale: { member: 1, moderator: 1, owner: 1, paid: 1 }, // per-type font multipliers
     pinComments: true,    // right-click to pin & drag an individual comment
-    spreadStrength: 0.35, // how strongly length affects speed (0..1)
+    spreadStrength: 0.20, // how strongly length affects speed (0..1)
     flowDirection: "rtl", // rtl (right to left) | ltr (left to right)
     density: "top",       // top | bottom | random lane packing
     maxWidthPct: 1,       // clamp a comment's width to a fraction of the stage
@@ -88,7 +88,9 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     "outlineBlur",
     "lineHeight",
     "textColor",
-    "roleColors"
+    "roleColors",
+    "wrapText",
+    "maxWidthPct"
   ];
   const GEOMETRY_CONFIG_KEYS = ["dpr", "lineHeight", "topPct", "bottomPct", "scaleWithPlayer"];
 
@@ -155,12 +157,10 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       this.cfg = Object.assign({}, DEFAULTS, cfg);
       this.active = [];
       this.nextActive = [];
-      this.activeMinHeap = [];
+      this._weakest = null;
       this.nextSpriteId = 1;
       this.pending = [];
       this.pendingHead = 0;     // ring head index — avoids O(n) Array.shift()
-      this.ready = [];          // rasterized sprites waiting to be admitted
-      this.readyHead = 0;       // ring head index for `ready`
       this.lanes = [];          // per-lane time the last tail clears the entry edge
       this.laneExit = [];       // per-lane time the last tail leaves the far edge
       this.cache = new Map();   // raster key -> atlas slot (validated by page generation)
@@ -181,6 +181,8 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       this.lastTs = 0;
       this._dirty = true;       // canvas needs a clear+redraw next frame
       this.frameEMA = 16;
+      this._motionStep = 16;
+      this._intervals = new Float64Array(5);
       this.dynamicCap = this.cfg.maxActive;
       this.dropped = 0;
       this.shown = 0;
@@ -242,11 +244,9 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       this.canvas = null; this.ctx = null;
       this.active.length = 0;
       this.nextActive.length = 0;
-      this.activeMinHeap.length = 0;
+      this._weakest = null;
       this.pending.length = 0;
       this.pendingHead = 0;
-      this.ready.length = 0;
-      this.readyHead = 0;
       this.recentLen = 0;
       this.recentPos = 0;
       this.recentBucketMap.clear();
@@ -274,11 +274,11 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     clear() {
       this.active.length = 0;
       this.nextActive.length = 0;
-      this.activeMinHeap.length = 0;
+      this._weakest = null;
       this.pending.length = 0;
       this.pendingHead = 0;
-      this.ready.length = 0;
-      this.readyHead = 0;
+      this.lanes.fill(0);
+      this.laneExit.fill(0);
       this._dirty = true;
       for (const page of this._pages) page.sprites = 0; // nothing on screen holds a slot now
       this.recentLen = 0;
@@ -312,7 +312,6 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       return {
         active: this.active.length, cap: this.dynamicCap, dropped: this.dropped,
         shown: this.shown, queued: this.pending.length - this.pendingHead,
-        ready: this._readyCount(),
         fps: Math.round(1000 / this.frameEMA), cache: this.cache.size,
         pages: this._pages.length,
         drawn: this._drawn, longTasks: this.longTasks,
@@ -329,7 +328,9 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     // Apply a stage size in CSS px.
     _setSize(width, height) {
       if (!this.canvas) return;
-      this.w = Math.max(1, Math.round(width));
+      const w = Math.max(1, Math.round(width));
+      if (this.w !== w && this.cfg.maxWidthPct < 1) this.cache.clear();
+      this.w = w;
       this.h = Math.max(1, Math.round(height));
       const dpr = this.cfg.dpr;
       this.canvas.width = Math.round(this.w * dpr);
@@ -349,7 +350,7 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     }
 
     start() { if (this.running) return; this.running = true; this.lastTs = 0; this.raf = requestAnimationFrame(this._loop); }
-    stop() { this.running = false; cancelAnimationFrame(this.raf); }
+    stop() { this.running = false; cancelAnimationFrame(this.raf); this.raf = 0; }
 
     // Admission control + spawn. Returns true if the comment was accepted.
     push(payload) {
@@ -378,6 +379,7 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
 
       this.pending.push({ payload: safePayload, priority });
       this.queued++;
+      if (this.running && !this.raf) this.raf = requestAnimationFrame(this._loop);
       return true;
     }
 
@@ -451,37 +453,21 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       return { labelColor: roleColor, band: "" };
     }
 
-    _readyCount() {
-      return this.ready.length - this.readyHead;
-    }
-
-    // Rasterization runs INSIDE the animation frame under a hard time budget.
-    // There are no free-running timers on the render thread: a timer task landing
-    // right before a vsync deadline is exactly what shows up as the periodic
-    // "jolt", and a dedicated worker stays smooth only while its event loop is
-    // idle apart from rAF.
+    // A single frame budget covers admission, rasterization and lane selection.
+    // Never create an atlas slot for a comment that cannot enter this frame.
     _drainPending() {
-      this._rasterizePending(this.cfg.rasterBudgetMs);
-
+      if (!this.canvas || this.pendingHead >= this.pending.length) return;
       let budget = this.cfg.spawnPerFrame;
       if (this.frameEMA > 28) budget = Math.max(1, Math.ceil(budget / 3));
       else if (this.frameEMA > 20) budget = Math.max(1, Math.ceil(budget / 2));
-
-      while (budget > 0 && this.readyHead < this.ready.length) {
-        const prep = this.ready[this.readyHead++];
-        if (this._admit(prep)) this.shown++;
+      const start = performance.now();
+      while (budget > 0 && this.pendingHead < this.pending.length) {
+        const next = this.pending[this.pendingHead++];
+        if (this._spawn(next.payload, next.priority)) this.shown++;
         budget--;
+        if (performance.now() - start >= this.cfg.rasterBudgetMs) break;
       }
-      this._compactReady();
-    }
-
-    _compactReady() {
-      if (this.readyHead === 0) return;
-      if (this.readyHead >= this.ready.length) { this.ready.length = 0; this.readyHead = 0; return; }
-      if (this.readyHead > 64 && this.readyHead * 2 >= this.ready.length) {
-        this.ready = this.ready.slice(this.readyHead);
-        this.readyHead = 0;
-      }
+      this._compactPending();
     }
 
     _compactPending() {
@@ -494,24 +480,6 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       }
     }
 
-    // Rasterize queued comments until the time budget is spent (or enough are
-    // buffered). Bounded so a burst never blows the frame budget, and driven only
-    // from the frame loop so there is no separate task to perturb frame pacing.
-    _rasterizePending(budgetMs) {
-      if (!this.canvas || this.pendingHead >= this.pending.length) return;
-      const highWater = Math.max(this.cfg.spawnPerFrame * 2, 8);
-      if (this._readyCount() >= highWater) return;
-      const t0 = performance.now();
-      while (this.pendingHead < this.pending.length && this._readyCount() < highWater) {
-        const next = this.pending[this.pendingHead++];
-        const prep = this._prepare(next.payload, next.priority);
-        if (prep) this.ready.push(prep);
-        if (performance.now() - t0 >= budgetMs) break;
-      }
-      this._compactPending();
-    }
-
-    // Rasterize a payload into a ready-to-admit sprite (no admission policy).
     _prepare(payload, priority) {
       const emphasis = payload.emphasis ?? 0;
       const scoreScale = this.cfg.sizeByScore
@@ -530,7 +498,7 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       const parts = (named ? [{ t: `${payload.author}: ` }, ...msgParts] : msgParts).slice(0, 60);
       const glow = emphasis >= 0.62 && this.frameEMA < 24; // skip glow when frames are heavy
       const slot = this._rasterize(parts, labelColor, fontPx, glow, band);
-      if (slot.page) slot.page.sprites++; // the prep holds its page until admitted or dropped
+      if (slot.page) slot.page.sprites++;
 
       const td = this.cfg.tierDurations;
       // Membership (stamp/announcement) items are visual, not readable prose.
@@ -550,47 +518,54 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       return { payload, priority, slot, w: slot.w, h: slot.h, dur };
     }
 
-    // Admit a prepared sprite: cap/eviction policy + lane assignment + push.
-    _admit(prep) {
+    // Decide before measuring text, allocating a bitmap or building an element.
+    _spawn(payload, priority) {
       if (this.active.length >= this.dynamicCap) {
         const weakest = this._peekActiveMin();
-        // Pinned comments are user-held and never evicted; drop the newcomer.
-        if (weakest && !weakest.pinned && prep.priority > weakest.priority) this._removeActive(weakest); // evict weakest
-        else { this.dropped++; this._releaseSlot(prep.slot); return false; } // drop incoming
+        if (!weakest || weakest.pinned || !(priority > weakest.priority)) {
+          this.dropped++;
+          return false;
+        }
+        this._removeActive(weakest);
       }
 
+      const prep = this._prepare(payload, priority);
       const now = performance.now();
+      let delay = 0;
       // A tier's time is how long a comment's head takes to cross the stage,
       // so the tiers differ in speed whatever the comment's width: a wide
       // comment stays on screen longer instead of moving faster.
       const vx = (this.w + this.gap) / prep.dur; // px per ms
-      const lane = this._pickLane(now, vx);
+      // Wrapped comments occupy consecutive rows. Keep ordinary text in
+      // a single lane even when its line box includes a little padding.
+      const span = Math.min(this.laneCount, Math.max(1, Math.round(prep.h / this.laneH)));
+      const lane = this._pickLane(now + delay, vx, span);
+      // If all lanes are busy, use up to one more batch window of runway.
+      // Book the lane from the actual entry and keep the original velocity.
+      const wait = this._laneReadyAt(lane, vx, span) - now;
+      if (wait > delay) delay = Math.min(wait, delay + 250);
+      const entryTime = now + delay;
       const dir = this.cfg.flowDirection === "ltr" ? 1 : -1;
-      const startX = dir < 0 ? this.w : -prep.w;
+      const startX = (dir < 0 ? this.w : -prep.w) - dir * vx * delay;
       const dist = this.w + prep.w + this.gap;
-      this.lanes[lane] = now + (prep.w + this.gap) / vx;
-      this.laneExit[lane] = now + (this.w + prep.w) / vx;
+      for (let i = lane; i < lane + span; i++) {
+        this.lanes[i] = Math.max(this.lanes[i] || 0, entryTime + (prep.w + this.gap) / vx);
+        this.laneExit[i] = Math.max(this.laneExit[i] || 0, entryTime + (this.w + prep.w) / vx);
+      }
 
       const slot = prep.slot;
       const entry = {
         img: slot.img, sx: slot.sx, sy: slot.sy, sw: slot.sw, sh: slot.sh, page: slot.page,
         w: prep.w, h: prep.h,
-        x: startX, y: this.laneTop + lane * this.laneH + this.laneH / 2,
-        vx, ttlMs: dist / vx + 600, priority: prep.priority,
+        x: startX, y: this.laneTop + (lane + span / 2) * this.laneH,
+        vx, ttlMs: delay + dist / vx + 600, priority: prep.priority,
         id: this.nextSpriteId++,
         index: this.active.length,
         active: true
       };
       this.active.push(entry);
-      this._heapPush(entry);
+      if (this._weakest && entry.priority < this._weakest.priority) this._weakest = entry;
       return true;
-    }
-
-    // Synchronous prepare+admit for callers that want immediate admission; the
-    // frame loop goes through the raster pump so text work stays off the frame.
-    _spawn(payload, priority) {
-      const prep = this._prepare(payload, priority);
-      return prep ? this._admit(prep) : false;
     }
 
     _removeActive(entry) {
@@ -604,6 +579,7 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       const last = this.active.length - 1;
       const removed = this.active[index];
       removed.active = false;
+      if (removed === this._weakest) this._weakest = null;
       this._releaseSlot(removed);
       if (index !== last) {
         const moved = this.active[last];
@@ -613,53 +589,16 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       this.active.pop();
     }
 
+    // Below capacity there is no work to do. At capacity a rejected burst
+    // shares one minimum lookup. Keep no history of expired sprites.
     _peekActiveMin() {
-      const heap = this.activeMinHeap;
-      while (heap.length && !heap[0].active) this._heapPop();
-      return heap[0] || null;
-    }
-
-    _heapPush(entry) {
-      const heap = this.activeMinHeap;
-      heap.push(entry);
-      let index = heap.length - 1;
-      while (index > 0) {
-        const parent = (index - 1) >> 1;
-        if (this._heapLess(heap[parent], entry)) break;
-        heap[index] = heap[parent];
-        index = parent;
+      if (this._weakest?.active) return this._weakest;
+      let min = null;
+      for (const a of this.active) {
+        if (!min || a.priority < min.priority || (a.priority === min.priority && a.id < min.id)) min = a;
       }
-      heap[index] = entry;
-    }
-
-    _heapPop() {
-      const heap = this.activeMinHeap;
-      const root = heap[0];
-      const last = heap.pop();
-      if (heap.length && last) {
-        heap[0] = last;
-        this._heapDown(0);
-      }
-      return root;
-    }
-
-    _heapDown(index) {
-      const heap = this.activeMinHeap;
-      const item = heap[index];
-      for (;;) {
-        let child = index * 2 + 1;
-        if (child >= heap.length) break;
-        const right = child + 1;
-        if (right < heap.length && this._heapLess(heap[right], heap[child])) child = right;
-        if (this._heapLess(item, heap[child])) break;
-        heap[index] = heap[child];
-        index = child;
-      }
-      heap[index] = item;
-    }
-
-    _heapLess(a, b) {
-      return a.priority < b.priority || (a.priority === b.priority && a.id < b.id);
+      this._weakest = min;
+      return min;
     }
 
     _displayParts(payload) {
@@ -769,29 +708,31 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
     // comment's head can get there, so a faster comment never runs into a
     // slower one. Both paths are straight lines, so checking the two ends is
     // enough.
-    _laneReadyAt(i, vx) {
-      const entry = this.lanes[i];
-      if (!(vx > 0)) return entry;
-      return Math.max(entry, (this.laneExit[i] || 0) - (this.w - this.gap) / vx);
+    _laneReadyAt(i, vx, span = 1) {
+      const crossing = vx > 0 ? (this.w - this.gap) / vx : Infinity;
+      let at = 0;
+      for (let row = i; row < i + span; row++) {
+        at = Math.max(at, this.lanes[row] || 0, (this.laneExit[row] || 0) - crossing);
+      }
+      return at;
     }
 
-    _pickLane(now, vx = 0) {
-      const n = this.laneCount;
+    _pickLane(now, vx = 0, span = 1) {
+      const n = this.laneCount - span + 1;
       const mode = this.cfg.density || "top";
-      // Prefer a lane that is already clear; otherwise the one that frees soonest.
-      const free = mode === "random" ? [] : null;
+      // Find the earliest fallback in the same pass. For random placement
+      // sample the open lanes uniformly without allocating a list.
+      let best = 0, bestFree = Infinity, count = 0;
       for (let k = 0; k < n; k++) {
         const i = mode === "bottom" ? n - 1 - k : k;
-        if (this._laneReadyAt(i, vx) <= now) {
-          if (free) free.push(i);
-          else return i;
+        const at = this._laneReadyAt(i, vx, span);
+        if (at <= now) {
+          if (mode !== "random") return i;
+          if (Math.random() * ++count < 1) best = i;
+        } else if (!count && at < bestFree) {
+          best = i;
+          bestFree = at;
         }
-      }
-      if (free && free.length) return free[Math.floor(Math.random() * free.length)];
-      let best = 0, bestFree = Infinity;
-      for (let i = 0; i < n; i++) {
-        const f = this._laneReadyAt(i, vx);
-        if (f < bestFree) { bestFree = f; best = i; }
       }
       return best;
     }
@@ -819,19 +760,24 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
         }
         return [`${chars.slice(0, Math.max(1, lo - 1)).join("")}…`];
       }
-      const all = [];
+      const lines = [];
       let current = "";
       for (const ch of chars) {
-        if (current && measure(current + ch) > maxPx) { all.push(current); current = ch; }
-        else current += ch;
+        if (current && measure(current + ch) > maxPx) {
+          if (lines.length === MAX_WRAP_LINES - 1) {
+            // Never measure the tail that would be discarded. Trim by code
+            // point so an ellipsis cannot split a surrogate pair.
+            const last = [...current];
+            while (last.length > 1 && measure(last.join("") + "…") > maxPx) last.pop();
+            lines.push(last.join("") + "…");
+            return lines;
+          }
+          lines.push(current);
+          current = ch;
+        } else current += ch;
       }
-      if (current) all.push(current);
-      if (all.length <= MAX_WRAP_LINES) return all;
-      const kept = all.slice(0, MAX_WRAP_LINES);
-      let last = kept[MAX_WRAP_LINES - 1];
-      while (last.length > 1 && measure(`${last}…`) > maxPx) last = last.slice(0, -1);
-      kept[MAX_WRAP_LINES - 1] = `${last}…`;
-      return kept;
+      if (current) lines.push(current);
+      return lines;
     }
 
     // Trim a plain string to the configured max width (kept for tests/consumers).
@@ -1056,33 +1002,32 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
       page.ctx.clearRect(0, 0, ATLAS_PAGE_W, ATLAS_PAGE_H);
     }
 
-    // Drop a sprite's (or an un-admitted prep's) hold on its atlas page.
+    // Drop a sprite's hold on its atlas page.
     _releaseSlot(ref) {
       if (ref && ref.page) ref.page.sprites--;
     }
 
     _loop(ts) {
       if (!this.running) return;
-      // Comments advance by the SMOOTHED frame interval, not by the raw rAF
-      // delta. When the compositor misses a vsync the screen has already shown
-      // a repeated frame; advancing by the raw 33 ms afterwards lands every
-      // comment two steps ahead, and that "hold, then double jump" is the
-      // judder people see (measured on a real YouTube page: 10-25 missed
-      // vsyncs per 12 s with the main thread idle, i.e. presentation-side
-      // misses no script can prevent). A running average turns each miss into
-      // a plain hold, while a sustained lower frame rate still converges to
-      // real-time speed within ~20 frames. Danmaku is not synced to a clock,
-      // so the small time drift is invisible. A very long gap (hidden/frozen
-      // tab) is a pause: no teleport and no expiry, so the scene survives.
+      // Track load separately from motion. A short hitch should not make
+      // a reader accelerate for several frames afterwards. The median of
+      // five intervals rejects one or two misses, while a sustained change
+      // in refresh rate still updates the step. No catch-up after a pause.
       const raw = this.lastTs ? ts - this.lastTs : this.frameEMA;
       this.lastTs = ts;
       let dt = 0;
       if (raw <= LONG_GAP_MS) {
         const sample = Math.min(raw, MIN_CAP_FRAME_MS);
         this.frameEMA = this.frameEMA * 0.9 + sample * 0.1;
-        dt = this.frameEMA;
         const fs = this.frameSamples;
         fs[this.frameSamplePos] = sample;
+        const recent = this._intervals;
+        for (let i = 0; i < recent.length; i++) {
+          recent[i] = i > this.frameSampleLen ? this._motionStep : fs[(this.frameSamplePos + fs.length - i) % fs.length];
+        }
+        recent.sort();
+        this._motionStep += (recent[2] - this._motionStep) * 0.1;
+        dt = this._motionStep;
         this.frameSamplePos = (this.frameSamplePos + 1) % fs.length;
         if (this.frameSampleLen < fs.length) this.frameSampleLen++;
       }
@@ -1092,11 +1037,10 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
 
       const ctx = this.ctx, dpr = this.cfg.dpr, invDpr = 1 / dpr;
       const arr = this.active, next = this.nextActive;
-      // Idle: nothing on screen and the canvas is already clear, so skip the
-      // full-canvas clear+composite entirely.
-      if (arr.length === 0 && !this._dirty) {
+      // No frame is due until a comment arrives.
+      if (!arr.length && !this._dirty && this.pendingHead >= this.pending.length) {
         this._drawn = 0;
-        this.raf = requestAnimationFrame(this._loop);
+        this.raf = this.lastTs = 0;
         return;
       }
       const dir = this.cfg.flowDirection === "ltr" ? 1 : -1;
@@ -1111,8 +1055,17 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
           a.x += a.vx * dt * dir;
           a.ttlMs -= dt;
           const gone = dir < 0 ? a.x + a.w < 0 : a.x > this.w;
-          if (gone || a.ttlMs <= 0) { a.active = false; this._releaseSlot(a); continue; } // expired
+          if (gone || a.ttlMs <= 0) {
+            a.active = false;
+            if (a === this._weakest) this._weakest = null;
+            this._releaseSlot(a);
+            continue;
+          }
         }
+        a.index = next.length;
+        next.push(a);
+        // Waiting for a lane, or dragged entirely out of view.
+        if (a.x >= this.w || a.x + a.w <= 0) continue;
         // Draw x at its exact (fractional) position. Snapping x to the device
         // grid quantises horizontal motion into alternating pixel steps
         // (measured ~18% per-frame velocity swing at dpr 0.75), which reads as
@@ -1120,13 +1073,12 @@ import { AUTHOR_ROLE_COLORS } from "./theme.js";
         // stair-step. Lane y never changes, so it stays snapped for crisp edges.
         const dy = Math.round((a.y - a.h / 2) * dpr) * invDpr;
         ctx.drawImage(a.img, a.sx, a.sy, a.sw, a.sh, a.x, dy, a.w, a.h);
-        a.index = next.length;
-        next.push(a);
         drawn++;
       }
       this._drawn = drawn;
       this._dirty = false;
       this.active = next;
+      arr.length = 0;
       this.nextActive = arr;
       this.raf = requestAnimationFrame(this._loop);
     }

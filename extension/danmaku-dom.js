@@ -26,7 +26,7 @@
   // What the main thread still does is add and remove elements, and every
   // frame in which it does so is a frame the compositor has to wait for and
   // commit. Those are the frames that can still arrive late. So the DOM is
-  // touched in batches: comments that arrive within BATCH_MS are added in one
+  // touched in batches: comments that arrive together are added in one
   // frame, each starting as far off-stage as keeps its own entry time, and
   // comments that have left are removed in that same frame.
 
@@ -40,9 +40,10 @@
   // many may be on screen is the "Max comments on screen" setting, whose note
   // warns that more can stutter.
   const EXIT_SLACK_PX = 8; // measured width is an estimate: clear the edge fully
-  // Every comment enters BATCH_MS after it arrived. The DOM work for all
-  // comments of one such window happens in a single frame.
-  const BATCH_MS = 250;
+  // Group nearby arrivals, with extra off-screen space for a simultaneous
+  // burst. The first item need not wait for the entire burst to enter.
+  const BATCH_MS = 100;
+  const BUSY_BATCH_MS = 250;
   const BATCH_ADMIT_MAX = 40; // comments added per batch; the rest wait for the next
   // A comment keeps moving off-stage for this long after it has left, so that
   // the next batch can remove it. An animation that is left to finish costs a
@@ -88,6 +89,9 @@
       super(cfg);
       this.layer = null;
       this.hud = null;
+      this._widths = new Map();
+      this._nextEntryAt = 0;
+      this._windowMs = BATCH_MS;
       this._timer = 0;
       this._onTimer = this._onTimer.bind(this);
     }
@@ -119,12 +123,20 @@
       this._removeHud();
       this.layer?.remove();
       this.layer = null;
+      this._nextEntryAt = 0;
+      this._windowMs = BATCH_MS;
+      this._widths.clear();
       super.detach();
     }
 
     clear() {
       for (const sprite of this.active) this._releaseSlot(sprite);
+      this._nextEntryAt = 0;
+      this._windowMs = BATCH_MS;
+      clearTimeout(this._timer);
+      this._timer = 0;
       super.clear();
+      this._wake();
     }
 
     setConfig(partial) {
@@ -144,6 +156,7 @@
           if (!sprite.pinned && sprite.anim) this._run(sprite, this._spriteX(sprite), this.w);
         }
       }
+      this.onSceneChange?.();
     }
 
     // Text style shared by every comment lives on the layer, so a settings
@@ -186,18 +199,15 @@
       for (const sprite of this.active) sprite.anim?.pause();
     }
 
-    push(payload) {
-      const accepted = super.push(payload);
-      if (accepted) this._wake();
-      return accepted;
-    }
-
-    // Schedule the next batch, BATCH_MS from now, if there is work for one and
-    // none is scheduled. _frameAt is when that batch is due.
+    // Respond quickly on an empty stage. Once many layers are in flight,
+    // give the compositor longer uninterrupted runs between style commits.
+    // Separate thresholds avoid oscillation near the transition.
     _wake() {
       if (!this.running || !this.layer || this.raf || this._timer || !this._hasWork()) return;
-      this._frameAt = performance.now() + BATCH_MS;
-      this._timer = setTimeout(this._onTimer, BATCH_MS);
+      if (this.active.length >= 2 * this.laneCount) this._windowMs = BUSY_BATCH_MS;
+      else if (this.active.length <= this.laneCount) this._windowMs = BATCH_MS;
+      this._frameAt = performance.now() + this._windowMs;
+      this._timer = setTimeout(this._onTimer, this._windowMs);
     }
 
     // The batch itself runs in an animation frame: a frame is only produced
@@ -228,6 +238,7 @@
       this._updateDynamicCap();
       this._drainPending();
       this._drawn = this.active.length;
+      this.onSceneChange?.();
       if (this.cfg.debugHud) this._updateHud();
       else this._removeHud();
       this._wake();
@@ -242,20 +253,31 @@
       }
     }
 
-    // Add the queued comments. Measuring is cheap (no rasterization), so there
-    // is no separate prepared queue. Each comment enters BATCH_MS after it
-    // arrived, whenever within the batch window that was.
+    // Keep naturally spaced arrivals. Spread simultaneous arrivals across
+    // the remaining window by starting them farther off screen. There are no
+    // per-comment DOM timers or animation delays.
     _drainPending() {
       const now = performance.now();
       const staleBefore = now - (this.cfg.maxWaitMs || Infinity);
       let room = BATCH_ADMIT_MAX;
+      let earliest = Math.max(0, this._nextEntryAt - now);
       while (room > 0 && this.pendingHead < this.pending.length) {
         const next = this.pending[this.pendingHead++];
         if (next.at < staleBefore) { this.dropped++; continue; } // waited too long to still be live
-        const prep = this._prepare(next.payload, next.priority);
-        prep.delay = Math.min(BATCH_MS, Math.max(0, next.at + BATCH_MS - now));
-        if (this._admit(prep)) this.shown++;
+        const delay = Math.max(earliest, next.at + this._windowMs - now);
+        if (this._spawn(next.payload, next.priority, delay)) {
+          this.shown++;
+          const count = Math.min(room, this.pending.length - this.pendingHead + 1);
+          earliest = delay + Math.min(1000 / 60, (BUSY_BATCH_MS - delay) / count);
+          this._nextEntryAt = now + earliest;
+        }
         room--;
+        // Slow font fallback or a long wrapped message can consume the whole
+        // frame. Continue this batch at the next vsync before opening another.
+        if (room && this.pendingHead < this.pending.length && performance.now() - now >= this.cfg.rasterBudgetMs) {
+          this.raf = requestAnimationFrame(this._loop);
+          break;
+        }
       }
       this._compactPending();
     }
@@ -281,15 +303,17 @@
       let contentW = 0;
       if (parts.some((part) => part.u)) {
         // Emoji messages stay on one line, as in the canvas renderer.
-        this._setMeasureFont(fontPx);
         for (const part of parts) {
-          contentW += part.u ? emojiW : this.measure.measureText(part.t).width;
+          contentW += part.u ? emojiW : this._textWidth(part.t, fontPx);
         }
         lines = [parts];
+      } else if (parts.length === 1 && cfg.maxWidthPct >= 1) {
+        lines = [parts];
+        contentW = this._textWidth(parts[0].t, fontPx);
       } else {
         const texts = this._layoutLines(parts.map((part) => part.t).join(""), fontPx);
         lines = texts.map((t) => [{ t }]);
-        for (const t of texts) contentW = Math.max(contentW, this.measure.measureText(t).width);
+        for (const t of texts) contentW = Math.max(contentW, this._textWidth(t, fontPx));
       }
       return {
         lines, fontPx, lineH, pad, glow, blur, strokeWidth,
@@ -299,9 +323,23 @@
       };
     }
 
-    _setMeasureFont(fontPx) {
+    // Repeated reactions can share a width across batches, colors and roles.
+    // Bound the cache and keep long one-off messages out of it.
+    _textWidth(text, fontPx) {
+      const font = `${this.cfg.fontWeight || 700} ${fontPx}px ${this.cfg.fontFamily || DEFAULT_FAMILY}`;
+      const key = text.length <= 64 ? font + "\n" + text : null;
+      if (key !== null) {
+        const cached = this._widths.get(key);
+        if (cached != null) return cached;
+      }
       if (!this.measure) this.measure = document.createElement("canvas").getContext("2d");
-      this.measure.font = `${this.cfg.fontWeight || 700} ${fontPx}px ${this.cfg.fontFamily || DEFAULT_FAMILY}`;
+      this.measure.font = font;
+      const width = this.measure.measureText(text).width;
+      if (key !== null) {
+        if (this._widths.size >= 512) this._widths.delete(this._widths.keys().next().value);
+        this._widths.set(key, width);
+      }
+      return width;
     }
 
     // Build a comment's element. Text goes in as text nodes and every style
@@ -403,11 +441,33 @@
 
     // Where a sprite is right now. A moving one is placed by the compositor;
     // its position follows from the animation's clock.
-    _spriteX(sprite) {
+    _spriteX(sprite, now = performance.now()) {
       const anim = sprite.anim;
       if (!anim) return sprite.x;
-      const t = Number(anim.currentTime) || 0;
+      // Between main frames the document timeline may still report the
+      // previous frame. Running animations use the default document timeline
+      // at rate 1. Paused and newly created ones need their hold time.
+      const t = this.running && anim.startTime != null && !anim.pending
+        ? now - anim.startTime
+        : Number(anim.currentTime) || 0;
       return sprite.x0 + (sprite.x1 - sprite.x0) * clamp01(t / sprite.durMs);
+    }
+
+    // At constant velocity a stationary pointer can only change state when
+    // one of the two horizontal edges of a comment crosses it. The endpoint
+    // records the direction of this animation even after a settings change.
+    nextHitChangeMs(x, y, now = performance.now()) {
+      let next = Infinity;
+      for (const a of this.active) {
+        if (!a.anim || y < a.y - a.h / 2 || y > a.y + a.h / 2) continue;
+        const left = this._spriteX(a, now);
+        const ltr = a.x1 > a.x0;
+        const toExit = ltr ? x - left : left + a.w - x;
+        if (toExit < 0) continue;
+        const toEnter = toExit - a.w;
+        next = Math.min(next, (toEnter > 0 ? toEnter : toExit) / a.vx);
+      }
+      return next;
     }
 
     // Hold a sprite where it is (pinned).
@@ -415,8 +475,7 @@
       if (sprite.el) sprite.el.style.transform = `translate(${sprite.x}px, ${this._top(sprite)}px)`;
     }
 
-    // Remove a sprite's element. Called for every sprite that leaves the stage;
-    // a comment that was prepared but never admitted has no element.
+    // Remove a sprite's element when it leaves the stage.
     _releaseSlot(ref) {
       if (!ref || !ref.el) return;
       if (ref.anim) {
@@ -428,12 +487,12 @@
       ref.el = null;
     }
 
-    _hitTest(x, y) {
+    _hitTest(x, y, now = performance.now()) {
       const arr = this.active;
       for (let i = arr.length - 1; i >= 0; i--) {
         const a = arr[i];
         if (y < a.y - a.h / 2 || y > a.y + a.h / 2) continue;
-        const ax = this._spriteX(a);
+        const ax = this._spriteX(a, now);
         if (x >= ax && x <= ax + a.w) return a;
       }
       return null;

@@ -77,8 +77,8 @@ import { clamp } from "./math.js";
     { key: "scaleModerator", group: "Types",     label: "Moderator size",         type: "range", min: 50, max: 200, step: 5, unit: "%", default: 100 },
     { key: "scaleOwner",   group: "Types",       label: "Owner size",             type: "range", min: 50, max: 200, step: 5, unit: "%", default: 100 },
     { key: "scalePaid",    group: "Types",       label: "Super chat size",        type: "range", min: 50, max: 200, step: 5, unit: "%", default: 100 },
-    { key: "speedPct",     group: "Speed",       label: "Scroll speed",           type: "range", min: 50,  max: 200,  step: 10, unit: "%", default: 120 },
-    { key: "fastMs",       group: "Speed",       label: "Fast tier time",         type: "range", min: 2000, max: 12000, step: 250, unit: "ms", default: 3000 },
+    { key: "speedPct",     group: "Speed",       label: "Scroll speed",           type: "range", min: 50,  max: 200,  step: 10, unit: "%", default: 110 },
+    { key: "fastMs",       group: "Speed",       label: "Fast tier time",         type: "range", min: 2000, max: 12000, step: 250, unit: "ms", default: 3500 },
     { key: "normalMs",     group: "Speed",       label: "Normal tier time",       type: "range", min: 3000, max: 16000, step: 250, unit: "ms", default: 4000 },
     { key: "slowMs",       group: "Speed",       label: "Slow tier time",         type: "range", min: 4000, max: 20000, step: 250, unit: "ms", default: 5000 },
     { key: "maxActive",    group: "Performance", label: "Max comments on screen", type: "range", min: 100, max: 2000, step: 50,            default: 250 },
@@ -92,7 +92,7 @@ import { clamp } from "./math.js";
     { key: "topPct",       group: "Layout",      label: "Top clear zone",         type: "range", min: 0,   max: 40,   step: 1, unit: "%",  default: 8 },
     { key: "bottomPct",    group: "Layout",      label: "Bottom clear zone",      type: "range", min: 0,   max: 40,   step: 1, unit: "%",  default: 14 },
     { key: "lengthSpread", group: "Behavior",    label: "Vary speed by length",   type: "bool",                                   default: true },
-    { key: "spreadStrength", group: "Behavior",  label: "Length speed strength",  type: "range", min: 0,   max: 100,  step: 5, unit: "%", default: 35 },
+    { key: "spreadStrength", group: "Behavior",  label: "Length speed strength",  type: "range", min: 0,   max: 100,  step: 5, unit: "%", default: 20 },
     { key: "dedup",        group: "Behavior",    label: "Drop near-duplicates",   type: "bool",                                   default: true },
     { key: "dedupThreshold", group: "Behavior",  label: "Duplicate strictness",   type: "range", min: 1,   max: 8,    step: 1,            default: 3 },
     { key: "flowDirection", group: "Behavior",   label: "Flow direction",         type: "select",  default: "rtl",
@@ -251,7 +251,7 @@ import { clamp } from "./math.js";
   }
 
   const SPEED_PRESETS = {
-    default:  { label: "Default",            speedPct: 120, fastMs: 3000, normalMs: 4000,  slowMs: 5000, spreadStrength: 35 },
+    default:  { label: "Default",            speedPct: 110, fastMs: 3500, normalMs: 4000,  slowMs: 5000, spreadStrength: 20 },
     niconico: { label: "Niconico (fast)",    speedPct: 120, fastMs: 3500, normalMs: 4000,  slowMs: 5000,  spreadStrength: 20 },
     relaxed:  { label: "Relaxed (readable)", speedPct: 80,  fastMs: 7000, normalMs: 9000,  slowMs: 12000, spreadStrength: 45 }
   };

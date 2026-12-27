@@ -25,6 +25,7 @@
 // (It will not run in a display-less CI sandbox; that's expected.)
 
 import { chromium } from "playwright"
+import { resolve as resolvePath } from "node:path"
 import { fileURLToPath } from "node:url"
 
 if (process.env.CI && process.env.SYC_REQUIRE_EXTENSION_E2E !== "1") {
@@ -32,7 +33,9 @@ if (process.env.CI && process.env.SYC_REQUIRE_EXTENSION_E2E !== "1") {
   process.exit(0)
 }
 
-const EXT = fileURLToPath(new URL("../../extension", import.meta.url))
+const EXT = process.env.SYC_EXTENSION_DIR
+  ? resolvePath(process.env.SYC_EXTENSION_DIR)
+  : fileURLToPath(new URL("../../extension", import.meta.url))
 const useHeadlessChrome =
   process.env.CI === "1" || process.env.CI === "true" || process.env.SYC_EXTENSION_HEADLESS === "1"
 const FAKE_VIDEO_ID = "VIDEOIDXXXX"
@@ -237,6 +240,7 @@ async function main() {
   let dragged = false
   let hidden = false
   let sealed = false
+  let continuous = false
   let pip = false
   let canvasPainted = false
   let spaStarted = false
@@ -316,6 +320,42 @@ async function main() {
     sealed = (await stageFrame.evaluate(() => globalThis.__sycClears)) === 0
     console.log(`stage ignores page scripts=${sealed}`)
 
+    // A chat list can be replaced without reloading its frame. Add one
+    // complete batch and one message whose text is populated in a later task.
+    const chat = watch.frames().find(frame => frame.url().includes("/live_chat?"))
+    const start = Date.now()
+    await chat.evaluate(() => {
+      const items = document.getElementById("items")
+      const replacement = items.cloneNode(false)
+      const fragment = document.createDocumentFragment()
+      for (let i = 0; i <= 12; i++) {
+        const row = items.firstElementChild.cloneNode(true)
+        row.querySelector("#author-name").textContent = "Batch"
+        const message = row.querySelector("#message")
+        message.textContent = i < 12 ? "burst " + i : ""
+        if (i === 12) setTimeout(() => { message.textContent = "burst 12" }, 80)
+        fragment.append(row)
+      }
+      replacement.append(fragment)
+      items.replaceWith(replacement)
+    })
+    await waitUntil(() => stageFrame.evaluate(() => globalThis.__sycOverlay.active.length === 13), 3500).catch(() => {})
+    const elapsed = Date.now() - start
+    const batch = await stageFrame.evaluate(() => globalThis.__sycOverlay.active.map(a => a.el.textContent))
+    await watch.evaluate(() => {
+      window.dispatchEvent(new Event("yt-player-updated"))
+      window.dispatchEvent(new Event("yt-page-data-updated"))
+    })
+    await sleep(150)
+    const kept = await stageFrame.evaluate(() => globalThis.__sycClears === 0 && globalThis.__sycOverlay.active.length === 13)
+    await watch.evaluate(() => {
+      history.pushState({}, "", "/watch?v=SECONDVIDEO")
+      window.dispatchEvent(new Event("yt-navigate-finish"))
+    })
+    await waitUntil(() => stageFrame.evaluate(() => globalThis.__sycOverlay.active.length === 0), 1500)
+    continuous = elapsed < 1500 && batch.length === 13 && batch.every((text, i) => text === "burst " + i) && kept
+    console.log(`replaced chat list: ${batch.length}/13 in ${elapsed} ms, kept across player updates=${kept}, cleared on video change`)
+
     // 7. Picture-in-picture (only where the browser has Document PiP).
     const hasPip = await watch.evaluate(() => "documentPictureInPicture" in window)
     if (!hasPip) {
@@ -346,7 +386,9 @@ async function main() {
     // 8. Switch to the canvas renderer: the stage rebuilds itself in place.
     await page.evaluate(async () => {
       const got = await chrome.storage.sync.get("syc:settings")
-      await chrome.storage.sync.set({ "syc:settings": { ...got["syc:settings"], renderer: "canvas" } })
+      // The PiP fixture uses a video with no media. It stays paused even
+      // when the watch page reattaches after the navigation above.
+      await chrome.storage.sync.set({ "syc:settings": { ...got["syc:settings"], renderer: "canvas", pauseWithVideo: false } })
     })
     const stageNow = () => watch.frames().find(frame => frame.url().includes("/stage.html"))
     await waitUntil(
@@ -356,14 +398,13 @@ async function main() {
     await stageNow()
       .evaluate(() => {
         const text = "canvas renderer e2e comment"
-        globalThis.__sycOverlay.start() // step 7 left a paused video, which pauses the comments
         globalThis.__sycOverlay.push({ text, parts: [{ t: text }], tier: 1, durationMs: 5000, score: 0.3, emphasis: 0.2, authorType: "normal", kind: "text" })
       })
       .catch(() => {})
     canvasPainted = await stagePainted(watch, 5000).catch(() => false)
     await page.evaluate(async () => {
       const got = await chrome.storage.sync.get("syc:settings")
-      await chrome.storage.sync.set({ "syc:settings": { ...got["syc:settings"], renderer: "compositor" } })
+      await chrome.storage.sync.set({ "syc:settings": { ...got["syc:settings"], renderer: "compositor", pauseWithVideo: true } })
     })
     console.log(`canvas renderer painted=${canvasPainted}`)
   }
@@ -414,12 +455,34 @@ async function main() {
     realPainted = await (async () => {
       try {
         await real.goto(realYoutubeUrl, { waitUntil: "domcontentloaded", timeout: 60000 })
+        // The extension respects a paused player. Start muted playback in
+        // the temporary profile even if YouTube did not autoplay.
+        await real.locator("video").first().evaluate(video => {
+          video.muted = true
+          video.play().catch(() => {})
+        }, undefined, { timeout: 10000 })
         await real.waitForSelector(".syc-danmaku-canvas", { timeout: 30000 })
         return await stagePainted(real, Math.max(1000, realYoutubeTimeoutMs))
-      } catch {
+      } catch (error) {
+        console.log("real YouTube setup failed", error.name)
         return false
       }
     })()
+    if (!realPainted) {
+      const player = await real.evaluate(() => {
+        const video = document.querySelector("video")
+        return {
+          paused: video?.paused,
+          seconds: video?.currentTime,
+          stage: !!document.querySelector(".syc-danmaku-canvas"),
+          playability: globalThis.ytInitialPlayerResponse?.playabilityStatus?.status,
+          live: globalThis.ytInitialPlayerResponse?.videoDetails?.isLive,
+        }
+      }).catch(() => null)
+      const chats = real.frames().filter(f => f.url().includes("/live_chat"))
+      const counts = await Promise.all(chats.map(f => f.locator("yt-live-chat-text-message-renderer").count().catch(() => null)))
+      console.log("real YouTube diagnostics", { player, counts })
+    }
     console.log(
       realPainted
         ? `real YouTube smoke painted overlay: ${realYoutubeUrl}`
@@ -440,6 +503,7 @@ async function main() {
     dragged &&
     hidden &&
     sealed &&
+    continuous &&
     pip &&
     defaultRenderer === "compositor" &&
     canvasPainted &&

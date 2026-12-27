@@ -39,7 +39,7 @@
         const parts = typeof input === "object" && Array.isArray(input?.parts) ? input.parts : null;
         const m = measureComment(text, parts);
         const grams = bigramSet(m.body);
-        const similarity = maxSimilarity(grams, recent);
+        const isCopy = hasRecentCopy(grams, recent);
         if (grams.size > 0) {
           recent.push(grams);
           if (recent.length > RECENT_MAX) recent.shift();
@@ -49,7 +49,7 @@
         if (m.emoji > 0 && m.weight <= 2) reasons.push("emoji");
         else if (m.weight <= REACTION_MAX_WEIGHT) reasons.push("short");
         if (m.letters >= 4 && (m.repetition >= 0.5 || grams.size / m.letters <= 0.35)) reasons.push("repeat");
-        if (similarity >= COPY_SIMILARITY) reasons.push("copy");
+        if (isCopy) reasons.push("copy");
 
         const tier = reasons.length > 0
           ? TIER.FAST
@@ -57,7 +57,7 @@
         if (tier === TIER.SLOW) reasons.push("long");
         else if (tier === TIER.FAST) reasons.unshift("fallback-fast"); // stable tag (docs/CONTRACT.md)
 
-        const copy = similarity >= COPY_SIMILARITY ? 1 : 0;
+        const copy = isCopy ? 1 : 0;
         const variety = m.letters <= 1 ? m.letters : Math.min(grams.size / (m.letters - 1), 1);
         const quality = clamp01(
           0.2 +
@@ -119,7 +119,7 @@
   // What the viewer sees. `parts` ([{ t } | { u, a }]) are preferred: images
   // count as one emoji each and their alt text is ignored. Without parts the
   // text is all there is.
-  function measureComment(text, parts) {
+  function visibleRuns(text, parts) {
     let runs = "";
     let images = 0;
     if (parts && parts.length > 0) {
@@ -131,11 +131,15 @@
       runs = String(text ?? "");
     }
 
-    const chars = [...normalizeText(runs)];
+    return { runs: normalizeText(runs), images };
+  }
+
+  function measureComment(text, parts) {
+    const { runs, images } = visibleRuns(text, parts);
     let unicodeEmoji = 0;
     let weight = 0;
     let body = "";
-    for (const char of chars) {
+    for (const char of runs) {
       if (isEmojiLike(char)) unicodeEmoji += 1;
       else if (/[\p{L}\p{N}]/u.test(char)) {
         body += char;
@@ -158,8 +162,12 @@
 
   // On-screen length in characters, each emoji (image or Unicode) counting one.
   function visibleLength(text, parts) {
-    const m = measureComment(text, parts);
-    return m.units;
+    const { runs, images } = visibleRuns(text, parts);
+    let length = images;
+    for (const char of runs) {
+      if (/[\p{L}\p{N}\p{Extended_Pictographic}\p{Regional_Indicator}]/u.test(char)) length++;
+    }
+    return length;
   }
 
   function normalizeText(text) {
@@ -190,18 +198,26 @@
     return set;
   }
 
-  // Highest Jaccard similarity to a recent comment (0 = nothing alike).
-  function maxSimilarity(grams, recent) {
-    if (grams.size === 0) return 0;
-    let best = 0;
-    for (const other of recent) {
-      let shared = 0;
-      const [small, large] = grams.size <= other.size ? [grams, other] : [other, grams];
-      for (const gram of small) if (large.has(gram)) shared += 1;
-      const similarity = shared / (grams.size + other.size - shared);
-      if (similarity > best) best = similarity;
+  // Only the threshold matters. Each miss reduces the largest possible
+  // intersection by one and increases the smallest possible union by one.
+  function hasRecentCopy(grams, recent) {
+    if (!grams.size) return false;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const other = recent[i];
+      const small = grams.size <= other.size ? grams : other;
+      const large = small === grams ? other : grams;
+      let intersection = small.size;
+      const sum = small.size + large.size;
+      if (intersection / large.size < COPY_SIMILARITY) continue;
+      for (const gram of small) {
+        if (!large.has(gram)) {
+          intersection--;
+          if (intersection / (sum - intersection) < COPY_SIMILARITY) break;
+        }
+      }
+      if (intersection / (sum - intersection) >= COPY_SIMILARITY) return true;
     }
-    return best;
+    return false;
   }
 
   // 32-bit FNV-1a over a sequence of strings.

@@ -13,7 +13,9 @@
 // the stage process for the default compositor renderer (no script runs per
 // frame there), requestAnimationFrame callbacks for the canvas renderer.
 //
-// "Presented" is the number that matches what the eye sees. It counts, for
+// Presentation feedback is Chromium's estimate of when images reached the
+// display. It cannot measure panel response or a reader's experience.
+// The older swap-based "presented" estimate counts, for
 // every display frame, how many new frames of the stage's surface had arrived:
 // 1 is a fresh frame, 0 is the previous one held for another vsync, 2 means a
 // frame was never shown. A renderer can run its frame callback on every vsync
@@ -37,6 +39,10 @@
 //   SYC_SETTINGS='{"outlineWidth":0}' ...                     # any other settings to apply first
 //   SYC_EXTENSION_DIR=/path/to/other/extension ...            # another build of the extension, for an A/B in one session
 //   SYC_WINDOW_SIZE=2856,1461 ...                             # window size in px (default 1920,1080)
+//   SYC_FIXTURE_VIDEO=/tmp/test.webm ...                     # local video behind the real stage, no network
+//   SYC_HOVER=1 ...                                          # leave the pointer over the player
+//   SYC_HZ=60 ...                                            # refresh rate for presentation thresholds
+//   SYC_FIXTURE_VIDEO=/tmp/test.webm SYC_SYNTH_RATE=0 ...      # control with video and an idle stage
 //
 // Numbers to expect on a healthy build (12 s, 20 comments/s): missed vsyncs in
 // the low single digits and BeginMainFrame on the YouTube main thread well
@@ -51,9 +57,12 @@ const { chromium } = await import("playwright")
 const EXT = process.env.SYC_EXTENSION_DIR
   ? resolvePath(process.env.SYC_EXTENSION_DIR)
   : fileURLToPath(new URL("../extension", import.meta.url))
-const url = process.env.SYC_URL || "https://www.youtube.com/watch?v=coYw-eVU0Ks"
+const fixture = process.env.SYC_FIXTURE_VIDEO
+const url = fixture ? "https://www.youtube.com/watch?v=VIDEOIDXXXX" : process.env.SYC_URL || "https://www.youtube.com/watch?v=coYw-eVU0Ks"
 const seconds = Number(process.env.SYC_SECONDS || 12)
 const synthRate = Number(process.env.SYC_SYNTH_RATE || 20)
+const hz = Number(process.env.SYC_HZ || 60)
+if (!(hz > 0 && Number.isFinite(hz))) throw new Error("SYC_HZ must be a positive refresh rate")
 const settleMs = Number(process.env.SYC_SETTLE_MS || 20000)
 const wayland = process.env.SYC_WAYLAND === "1"
 const headless = process.env.SYC_HEADLESS === "1" // CPU-side numbers only: no real display or vsync
@@ -93,8 +102,22 @@ try {
 
   const page = await context.newPage()
   const cdp = await context.newCDPSession(page)
+  if (fixture) {
+    const video = readFileSync(fixture).toString("base64")
+    await page.route(/^https?:/, route => route.request().url() === url
+      ? route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><body style="margin:0;background:black">
+            <div class="html5-video-player" style="position:relative;width:1280px;height:720px">
+              <video muted loop playsinline autoplay style="width:100%;height:100%" src="data:video/webm;base64,${video}"></video>
+              <div class="ytp-right-controls"></div>
+            </div><ytd-watch-flexy theater><div id="chat"></div></ytd-watch-flexy></body>`,
+        })
+      : route.abort())
+  }
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 90000 })
-  await page.waitForTimeout(6000)
+  if (fixture) await page.waitForFunction(() => document.querySelector("video")?.currentTime > 0)
+  else await page.waitForTimeout(6000)
   await page.evaluate(() => {
     const v = document.querySelector("video")
     if (v) {
@@ -107,15 +130,21 @@ try {
   if (mode === "theater" && !theater) await page.keyboard.press("t")
   if (mode === "fullscreen") await page.keyboard.press("f")
   await page.waitForSelector(".syc-danmaku-canvas", { timeout: 30000 }) // the stage frame
-  await page.waitForTimeout(settleMs) // let YouTube finish its initial quality switch
+  if (!fixture) await page.waitForTimeout(settleMs) // let YouTube finish its initial quality switch
 
   // The engine lives in the stage frame (stage.html), not in the page.
-  const stage = page.frames().find(frame => frame.url().startsWith("chrome-extension://"))
+  const stage = page.frames().find(frame => frame.url().startsWith("chrome-extension://") && frame.url().endsWith("/stage.html"))
   if (!stage) throw new Error(`stage frame not found (extension ${extId})`)
+  await stage.waitForFunction(() => globalThis.__sycOverlay?.attached)
   const inOverlay = expression => stage.evaluate(expression)
   await inOverlay(`(() => {
     const o = globalThis.__sycOverlay
-    const m = globalThis.__m = { tsDelta: [], loopMs: [], lastTs: 0, pushed: 0 }
+    const m = globalThis.__m = { tsDelta: [], loopMs: [], lastTs: 0, pushed: 0, probes: 0 }
+    const hitState = o.hitState
+    o.hitState = function (...args) {
+      m.probes++
+      return hitState.apply(this, args)
+    }
     const realLoop = o._loop
     o._loop = function (ts) {
       const t0 = performance.now()
@@ -142,7 +171,17 @@ try {
   })()`)
   // No rAF probe in the page: a page-side rAF would itself make YouTube run its
   // lifecycle every vsync. The stage's own frame gaps measure smoothness.
-  await inOverlay("globalThis.__m.tsDelta.length = 0")
+  if (process.env.SYC_HOVER === "1") {
+    const box = await page.locator("iframe.syc-danmaku-canvas").boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 3)
+  }
+  if (fixture) await page.waitForTimeout(settleMs)
+  await inOverlay("Object.assign(globalThis.__m, {tsDelta: [], lastTs: 0, loopMs: [], pushed: 0, probes: 0})")
+  const videoQuality = () => page.evaluate(() => {
+    const q = document.querySelector("video")?.getVideoPlaybackQuality?.()
+    return q && [q.totalVideoFrames, q.droppedVideoFrames]
+  })
+  const videoStart = await videoQuality()
 
   const events = []
   cdp.on("Tracing.dataCollected", ({ value }) => events.push(...value))
@@ -169,10 +208,10 @@ try {
   }, 250)
   await page.waitForTimeout(seconds * 1000)
   clearInterval(gpuTimer)
+  const videoEnd = await videoQuality()
+  const m = await inOverlay(`(() => { const m = globalThis.__m; clearInterval(m.timer); const o = globalThis.__sycOverlay; return { tsDelta: m.tsDelta, loopMs: m.loopMs, pushed: m.pushed, probes: m.probes, stats: o.stats(), surface: o.canvas ? "canvas " + o.canvas.width + "x" + o.canvas.height + " desynchronized=" + o.ctx.getContextAttributes().desynchronized : "layer " + o.w + "x" + o.h } })()`)
   await cdp.send("Tracing.end")
   await complete
-
-  const m = await inOverlay(`(() => { const m = globalThis.__m; clearInterval(m.timer); const o = globalThis.__sycOverlay; return { tsDelta: m.tsDelta, loopMs: m.loopMs, pushed: m.pushed, stats: o.stats(), surface: o.canvas ? "canvas " + o.canvas.width + "x" + o.canvas.height + " desynchronized=" + o.ctx.getContextAttributes().desynchronized : "layer " + o.w + "x" + o.h } })()`)
   if (traceOut) writeFileSync(traceOut, JSON.stringify(events))
 
   const pct = (arr, p) => {
@@ -198,7 +237,41 @@ try {
     .map(e => e.ts / 1000)
     .sort((a, b) => a - b)
   const gaps = renderer === "compositor" ? draws.slice(1).map((ts, i) => ts - draws[i]) : m.tsDelta
-  const missed = gaps.reduce((sum, g) => sum + Math.max(0, Math.round(g / 16.667) - 1), 0)
+  const interval = 1000 / hz
+  const missed = gaps.reduce((sum, g) => sum + Math.max(0, Math.round(g / interval) - 1), 0)
+
+  // DrawAndSwap is a submission, not presentation feedback. Chromium records
+  // one presentation timestamp on both the display and the contributing
+  // renderer. Multiple reporters can end on that same tick. Count it once.
+  const displayed = new Set()
+  const feedback = new Set()
+  for (const e of events) {
+    if (e.pid === gpuPid && e.name === "Display::FrameDisplayed" && e.ph === "I") displayed.add(e.ts)
+    if (e.pid === stagePid && e.name === "SubmitCompositorFrameToPresentationCompositorFrame" && e.ph === "e") feedback.add(e.ts)
+  }
+  const panel = [...displayed].sort((a, b) => a - b)
+  const strict = interval * 1.125
+  const reportCadence = (label, times) => {
+    if (times.length < 2) {
+      console.log(`${label}: no presentation sample`)
+      return
+    }
+    const deltas = times.slice(1).map((ts, i) => (ts - times[i]) / 1000)
+    const span = (times.at(-1) - times[0]) / 1e6
+    const slow = deltas.filter(d => d > strict).length
+    const late = deltas.filter(d => d > interval * 1.5).length
+    console.log(`${label}: ${times.length} in ${span.toFixed(2)} s, gaps > ${strict.toFixed(2)} ms: ${slow}, > ${(interval * 1.5).toFixed(2)} ms: ${late}, p99 ${pct(deltas, 0.99)} ms, max ${pct(deltas, 1)} ms`)
+    if (span < seconds * 0.9) console.log("warning: presentation sample covers under 90% of the trace")
+  }
+  reportCadence("display feedback", panel)
+  if (renderer === "compositor" && (m.stats.active || m.pushed)) {
+    const updated = panel.filter(t => feedback.has(t))
+    reportCadence("stage feedback", updated)
+    if (updated.length > 1) {
+      const intermediate = panel.filter(t => updated[0] < t && t < updated.at(-1) && !feedback.has(t))
+      console.log(`display presentations without matching stage feedback: ${intermediate.length}`)
+    }
+  }
 
   // Presented cadence. The stage submits its frames either as compositor frames
   // or, for a desynchronized canvas, straight from the canvas. Its surface is
@@ -235,14 +308,20 @@ try {
     list.sort((a, b) => a - b)
     const followed = submits.filter(ts => (list[lowerBound(list, ts)] ?? Infinity) - ts < 5000).length
     const score = submits.length ? followed / submits.length : 0
-    if (list.length > 30 && (!stageSink || score > stageSink.score)) stageSink = { id, list, score }
+    if (score > 0 && list.length > 30 && (!stageSink || score > stageSink.score)) stageSink = { id, list, score }
   }
   const displayDraws = swaps.map(e => e.ts)
   const presented = [0, 0, 0]
+  const freshGaps = []
   if (stageSink) {
+    let last = 0
     for (let i = 1; i < displayDraws.length; i++) {
       const n = lowerBound(stageSink.list, displayDraws[i]) - lowerBound(stageSink.list, displayDraws[i - 1])
       presented[Math.min(n, 2)]++
+      if (n > 0) {
+        if (last) freshGaps.push((displayDraws[i] - last) / 1000)
+        last = displayDraws[i]
+      }
     }
   }
   const share = n => ((100 * n) / Math.max(1, presented[0] + presented[1] + presented[2])).toFixed(1)
@@ -294,6 +373,8 @@ try {
   const thread = (process, name) => [...tname].find(([key, n]) => n === name && pname.get(Number(key.split(":")[0])) === process)?.[0]
 
   console.log(`platform: ${wayland ? "wayland" : "x11"}  mode ${mode}  renderer ${renderer}  ${m.surface}  active=${m.stats.active}  pushed ${m.pushed} in ${seconds}s`)
+  console.log(`source: ${fixture ? "fixture" : "YouTube"}, hover probes: ${m.probes}, shown: ${m.stats.shown}, dropped: ${m.stats.dropped}`)
+  if (videoStart && videoEnd) console.log(`video frames: ${videoEnd[0] - videoStart[0]}, dropped: ${videoEnd[1] - videoStart[1]}`)
   console.log(`stage frames (${renderer === "compositor" ? "compositor draws" : "rAF"}): ${gaps.length} in ${seconds}s, p50 ${pct(gaps, 0.5)} ms, p99 ${pct(gaps, 0.99)} ms, max ${pct(gaps, 1)} ms`)
   console.log(`missed vsyncs: ${missed} (frame gaps > 25 ms: ${gaps.filter(g => g > 25).length})`)
   console.log(`script per frame: ${m.loopMs.length} frames ran script in ${seconds}s, p99 ${pct(m.loopMs, 0.99)} ms, max ${pct(m.loopMs, 1)} ms`)
@@ -303,7 +384,10 @@ try {
       : "presented: stage surface not found in the trace",
   )
   if (stageSink) console.log(`held by cause: display clock ${heldBy.display}, during a stage main-thread frame ${heldBy.main}, other ${heldBy.other}`)
+  if (freshGaps.length) console.log(`fresh stage at display swap: ${freshGaps.filter(g => g > 25).length} gaps > 25 ms, p99 ${pct(freshGaps, 0.99)} ms, max ${pct(freshGaps, 1)} ms`)
   console.log(`display swaps: ${swaps.length}, ${slowSwaps} took more than one interval`)
+  const swapGaps = displayDraws.slice(1).map((ts, i) => (ts - displayDraws[i]) / 1000)
+  console.log(`display gaps: p99 ${pct(swapGaps, 0.99)} ms, max ${pct(swapGaps, 1)} ms`)
   if (displayBegin.length) {
     console.log(
       `display BeginFrames: ${(displayBegin.length / covered).toFixed(1)}/s for ${(swaps.length / covered).toFixed(1)} draws/s, ` +

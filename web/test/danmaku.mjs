@@ -103,17 +103,13 @@ const assertFrameDeltaPacing = (label, Overlay) => {
   // next frame must NOT jump two steps to catch up: that "hold, then double
   // jump" is the visible judder. It advances by the smoothed interval instead.
   overlay._loop(1049)
-  near(
-    overlay.active[0].x,
-    9966.3,
-    `${label}: a missed frame advances by the smoothed interval, not the raw gap`,
-  )
-  near(overlay.active[0].ttlMs, 49966.3, `${label}: lifetime tracks the smoothed delta`)
+  near(overlay.active[0].x, 9968, `${label}: one missed frame leaves the step unchanged`)
+  near(overlay.active[0].ttlMs, 49968, `${label}: lifetime tracks the smoothed delta`)
 
   // A long main-thread hitch is not repaid either (samples are capped), so
   // recovery is a normal step rather than a teleport.
   overlay._loop(1249)
-  near(overlay.active[0].x, 9945.37, `${label}: a hitch does not teleport comments`)
+  near(overlay.active[0].x, 9952, `${label}: a hitch does not teleport comments`)
 
   // A sustained lower frame rate converges back to real-time speed.
   let ts = 1249
@@ -161,7 +157,7 @@ const assertRasterBudget = (label, Overlay) => {
     2,
     `${label}: payloads wait in the pending queue`,
   )
-  assert.equal(overlay._readyCount(), 0, `${label}: nothing is ready before a frame runs`)
+  assert.equal(overlay._pages.length, 0, `${label}: no atlas page before a frame runs`)
 
   // The frame loop rasterizes under budget and admits in the same tick.
   overlay.ctx = makeContext()
@@ -317,11 +313,16 @@ const assertIdleCanvasSkip = (label, Overlay) => {
   assert.equal(clears, 1, `${label}: clear() forces one wipe`)
   overlay._loop(1048)
   assert.equal(clears, 1, `${label}: the wipe happens once, then idles again`)
+  assert.equal(overlay.raf, 0, `${label}: no frames while silent`)
+  overlay.canvas = makeCanvas()
+  overlay.push(payload("fresh"))
+  assert.ok(overlay.raf, `${label}: the first arrival wakes the canvas`)
 }
 
 const assertMotionSmoothness = (label, Overlay) => {
   const draws = []
   const overlay = new Overlay({ dpr: 1.5, dedup: false, opacity: 1 })
+  overlay.w = 320
   overlay.ctx = {
     ...makeContext(),
     drawImage(img, sx, sy, sw, sh, x, y, w, h) {
@@ -566,7 +567,7 @@ const assertHideAuthor = (label, Overlay) => {
   overlay._spawn(by("troll 1", "UCtroll"), 0.5)
   overlay._spawn(by("hello", "UCfriend"), 0.5)
   overlay._spawn(by("troll 2", "UCtroll"), 0.5)
-  overlay.ready.push(overlay._prepare(by("troll 3", "UCtroll"), 0.5))
+  overlay._spawn(by("troll 3", "UCtroll"), 0.5)
   overlay.push(by("troll 4", "UCtroll"))
   overlay.push(by("friend 2", "UCfriend"))
   const pagesHeld = () => overlay._pages.reduce((n, page) => n + page.sprites, 0)
@@ -578,7 +579,7 @@ const assertHideAuthor = (label, Overlay) => {
     JSON.stringify(["UCfriend"]),
     `${label}: on-screen comments by the author are gone`,
   )
-  assert.equal(overlay._readyCount(), 0, `${label}: rasterized comments by the author are gone`)
+  assert.equal(overlay.nextActive.length, 0, `${label}: no hidden sprites retained for later`)
   assert.equal(
     JSON.stringify(overlay.pending.slice(overlay.pendingHead).map(item => item.payload.text)),
     JSON.stringify(["friend 2"]),
@@ -674,6 +675,23 @@ const assertTierSpeedAndLaneCatchUp = (label, Overlay) => {
     0,
     `${label}: after that, the lane is free again`,
   )
+
+  const wrap = new Overlay({
+    dpr: 1,
+    wrapText: true,
+    maxWidthPct: 0.2,
+    lengthSpread: false,
+    dedup: false,
+  })
+  wrap.canvas = makeCanvas()
+  wrap._setSize(300, 400)
+  wrap._spawn(payload("x".repeat(80)), 0.3)
+  wrap._spawn(payload("next"), 0.3)
+  assert.ok(
+    wrap.lanes.slice(0, 3).every(v => v > 0),
+    `${label}: reserve all three lines`,
+  )
+  assert.ok(wrap.active[1].y >= wrap.laneTop + 3 * wrap.laneH, `${label}: avoid the wrapped rows`)
 }
 
 // Fullscreen: text, lanes and gaps grow with players taller than the
@@ -882,12 +900,22 @@ const assertActiveCapEviction = (label, Overlay) => {
 
   assert.equal(overlay._spawn(payload("low"), 0.1), true, `${label}: first active spawn accepted`)
   assert.equal(overlay._spawn(payload("mid"), 0.2), true, `${label}: second active spawn accepted`)
+  const prepare = overlay._prepare.bind(overlay)
+  let prepared = 0
+  overlay._prepare = (...args) => {
+    prepared++
+    return prepare(...args)
+  }
   assert.equal(
     overlay._spawn(payload("weak"), 0.05),
     false,
     `${label}: weaker active candidate should drop at cap`,
   )
   assert.equal(overlay.dropped, 1, `${label}: dropped count should include rejected active item`)
+  for (let i = 0; i < 50; i++) overlay.push(payload("reject " + i, { score: 0, emphasis: 0 }))
+  while (overlay.pending.length) overlay._drainPending()
+  assert.equal(prepared, 0, `${label}: rejected bursts do not measure or rasterize text`)
+  assert.equal(overlay.dropped, 51, `${label}: each rejection counted once`)
   assert.equal(
     overlay._spawn(payload("high"), 0.9),
     true,
@@ -900,6 +928,14 @@ const assertActiveCapEviction = (label, Overlay) => {
     JSON.stringify([0.2, 0.9]),
     `${label}: active set should retain strongest priorities`,
   )
+  assert.equal(prepared, 1, `${label}: stronger replacement is prepared once`)
+  const weakest = overlay._peekActiveMin()
+  weakest.ttlMs = 0
+  overlay.running = true
+  overlay._loop(1016)
+  assert.equal(overlay._peekActiveMin().priority, 0.9, `${label}: an expired minimum is released`)
+  overlay.clear()
+  assert.equal(overlay._peekActiveMin(), null, `${label}: clear releases the last minimum`)
 }
 
 const assertLaneSelectionAndClear = (label, Overlay) => {

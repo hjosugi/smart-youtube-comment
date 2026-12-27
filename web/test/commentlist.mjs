@@ -110,8 +110,12 @@ class FakeFragment extends FakeNode {
   }
 }
 
+let createdDivs = 0
 globalThis.document = {
-  createElement: tag => new FakeNode(tag),
+  createElement: tag => {
+    if (tag === "div") createdDivs++
+    return new FakeNode(tag)
+  },
   createTextNode: text => new FakeText(text),
   createDocumentFragment: () => new FakeFragment(),
 }
@@ -156,8 +160,15 @@ node._scrollTop = 0
 list.pushMany([message(4), message(5)])
 assert("non-sticky batch does not force scroll", node.scrollWrites === 2, String(node.scrollWrites))
 
-list.pushMany(Array.from({ length: 205 }, (_, i) => message(i + 10)))
+createdDivs = 0
+list.pushMany(Array.from({ length: 205 }, (_, i) => [message(i + 10), null, { text: "" }]).flat())
 assert("batch pruning caps rows", list.count === 200, String(list.count))
+assert("only the retained rows were built", createdDivs === 200)
+assert(
+  "newest valid messages remain in order",
+  node.children.every((row, i) => row.firstChild.textContent === "author " + (i + 15)),
+)
+assert("bulk replacement does not force a reader to the bottom", node.scrollWrites === 2)
 
 list.setVisible(false)
 list.pushMany([message(999)])

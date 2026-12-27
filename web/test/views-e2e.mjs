@@ -44,6 +44,58 @@ const danmakuOff = await page.evaluate(
   () => JSON.parse(localStorage.getItem("syc:settings")).enabled,
 )
 
+// Hold an entire translation batch, switch sources and let the new batch
+// finish first. Neither the old promise nor old message IDs can block it.
+await page.evaluate(async () => {
+  const app = globalThis.SYCApp
+  app.stop()
+  await globalThis.SYCSettings.save({
+    ...(await globalThis.SYCSettings.load()),
+    translateTo: "ja",
+    enabled: true,
+    listEnabled: true,
+  })
+  const test = (globalThis.translationTest = { texts: [], filtered: 0, pushed: [] })
+  const apply = globalThis.SYCFilter.apply
+  globalThis.SYCFilter.apply = (...args) => {
+    test.filtered++
+    return apply(...args)
+  }
+  const push = app.overlay.push.bind(app.overlay)
+  app.overlay.push = m => {
+    test.pushed.push(m.text)
+    return push(m)
+  }
+  const waiting = new Promise(resolve => {
+    test.release = resolve
+  })
+  globalThis.SYCTranslate.translate = async text => {
+    test.texts.push(text)
+    await waiting
+    return "old " + text
+  }
+  app.startMockMode()
+})
+await page.waitForFunction(() => globalThis.translationTest.texts.length > 0)
+const translated = await page.evaluate(() => {
+  const test = globalThis.translationTest
+  globalThis.SYCTranslate.translate = async text => "new " + text
+  globalThis.SYCApp.startMockMode()
+  return { filtered: test.filtered, calls: test.texts.length, unique: new Set(test.texts).size }
+})
+await page.waitForFunction(() => globalThis.SYCApp.list.count > 0)
+const ordered = await page.evaluate(async () => {
+  const test = globalThis.translationTest
+  test.release()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const rows = [...document.querySelectorAll(".clist-text")].map(el => el.textContent)
+  return (
+    rows.length > 0 &&
+    test.pushed.length > 0 &&
+    [...rows, ...test.pushed].every(text => text.startsWith("new "))
+  )
+})
+
 await browser.close()
 close()
 
@@ -55,6 +107,12 @@ const checks = [
   ["list toggle hides the list", listOff.hidden === true],
   ["list toggle persists (listEnabled=false)", listOff.saved === false],
   ["danmaku toggle persists (enabled=false)", danmakuOff === false],
+  ["filter only once per message", translated.filtered === 15],
+  [
+    "one translation for each distinct string across both views",
+    translated.calls === translated.unique && translated.calls === 11,
+  ],
+  ["late translations never repopulate the next stream", ordered],
   ["no page errors", errors.length === 0],
 ]
 

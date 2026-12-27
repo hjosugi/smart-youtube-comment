@@ -69,58 +69,64 @@ let playbackMs = (): number => Infinity
 
 // --- message pipeline: gate once, fan out to danmaku (scored) + list (raw) ---
 const seen = createSeenTracker(4000)
-const remember = (id: string) => seen.add(id)
-const fate = makeFate({ seen, shouldDrop: (a: string, t: string) => filter.shouldDrop(a, t) })
+const fate = makeFate({ seen })
+let translateChain: Promise<void> = Promise.resolve()
+let batchGeneration = 0
 
-const onMessages = (msgs: ChatMessage[]) => {
-  const now = playbackMs()
-  const listBatch: ChatMessage[] = []
-  const renderMessages: ChatMessage[] = []
-  for (const raw of msgs) {
-    const m = sanitizeChatMessage(raw)
-    const f = fate(m, now - (cfg.timeshiftMs || 0))
-    if (f === "skip") continue
-    remember(m.id)
-    if (f !== "show") continue
-    const filtered = filter.apply(m.author, m.text)
-    if (filtered.drop) continue
-    const shown = filtered.text === m.text ? m : { ...m, text: filtered.text, parts: [] }
-    if (!shown.text.trim()) continue
-    globalThis.SYCEmoji?.preload(shown.parts)
-    if (cfg.listEnabled) listBatch.push(shown)
-    if (cfg.enabled) renderMessages.push(shown)
-  }
-  finishBatch(listBatch, renderMessages)
+const resetBatches = () => {
+  seen.clear()
+  batchGeneration++
+  translateChain = Promise.resolve()
 }
 
-const finishBatch = (listBatch: ChatMessage[], renderMessages: ChatMessage[]) => {
-  const target = cfg.translateTo
-  const Tr = globalThis.SYCTranslate
-  if (!target || !Tr?.translate) {
-    if (listBatch.length) list.pushMany(listBatch)
-    if (renderMessages.length) renderBatch(render, overlay, renderMessages)
-    return
+const onMessages = (msgs: ChatMessage[]) => {
+  const now = playbackMs() - (cfg.timeshiftMs || 0)
+  const batch: ChatMessage[] = []
+  const { enabled, listEnabled, translateTo } = cfg
+  for (const raw of msgs) {
+    // Gate on id and playback position before parsing emoji URLs. The filter
+    // both checks and rewrites text, so one pass suffices for both views.
+    const f = fate(raw, now)
+    if (f === "skip") continue
+    seen.add(raw.id)
+    if (f !== "show" || (!enabled && !listEnabled)) continue
+    const filtered = filter.apply(raw.author, raw.text)
+    if (filtered.drop || !filtered.text.trim()) continue
+    const shown = sanitizeChatMessage(
+      filtered.text === raw.text ? raw : { ...raw, text: filtered.text, parts: [] },
+    )
+    if (enabled && shown.parts.length) globalThis.SYCEmoji?.preload(shown.parts)
+    batch.push(shown)
   }
+  if (!batch.length) return
+  const display = (messages: ChatMessage[]) => {
+    if (listEnabled && cfg.listEnabled) list.pushMany(messages)
+    if (enabled && cfg.enabled) renderBatch(render, overlay, messages)
+  }
+  const translator = globalThis.SYCTranslate
+  if (!translateTo || !translator?.translate) return display(batch)
+
+  // One ordered translation per distinct string, shared by both views. A
+  // previous seek or video must neither block nor repopulate the new scene.
+  const generation = batchGeneration
   translateChain = translateChain.then(async () => {
-    const [translatedList, translatedRender] = await Promise.all([
-      translateBatch(listBatch, target),
-      translateBatch(renderMessages, target),
-    ])
-    if (translatedList.length) list.pushMany(translatedList)
-    if (translatedRender.length) renderBatch(render, overlay, translatedRender)
+    if (generation !== batchGeneration) return
+    const pending = new Map<string, Promise<string>>()
+    const translated = await Promise.all(
+      batch.map(async m => {
+        let result = pending.get(m.text)
+        if (!result) {
+          result = translator.translate(m.text, translateTo)
+          pending.set(m.text, result)
+        }
+        const text = await result
+        return text && text !== m.text ? { ...m, text, parts: [] } : m
+      }),
+    )
+    if (generation === batchGeneration && cfg.translateTo === translateTo) display(translated)
   })
 }
 
-// On-device translation is async; chain batches so display order is preserved.
-// SYCTranslate.translate never rejects and returns the source when unavailable.
-let translateChain: Promise<void> = Promise.resolve()
-const translateBatch = (batch: ChatMessage[], target: string): Promise<ChatMessage[]> =>
-  Promise.all(
-    batch.map(async (m: ChatMessage) => {
-      const text = await globalThis.SYCTranslate.translate(m.text, target)
-      return text && text !== m.text ? { ...m, text, parts: [] } : m
-    }),
-  )
 // --- sources ---
 const wakeLock = createWakeLock()
 let stop = () => {}
@@ -144,6 +150,7 @@ const rememberActiveHistory = () => {
 const startMockMode = () => {
   const generation = (sourceGeneration += 1)
   stop()
+  resetBatches()
   const isCurrent = () => generation === sourceGeneration
   overlay.attach($("stage"))
   setStatus("mock")
@@ -152,6 +159,7 @@ const startMockMode = () => {
     const wasCurrent = isCurrent()
     if (wasCurrent) sourceGeneration += 1
     stopMock()
+    resetBatches()
     overlay.detach()
     list.clear()
     if (wasCurrent) setStatus("stopped")
@@ -161,6 +169,7 @@ const startMockMode = () => {
 const startLive = async (videoId: string, relay: string, startSeconds = 0) => {
   const generation = (sourceGeneration += 1)
   stop()
+  resetBatches()
   const isCurrent = () => generation === sourceGeneration
   if (navigator.onLine === false) {
     activeVideo = null
@@ -172,7 +181,6 @@ const startLive = async (videoId: string, relay: string, startSeconds = 0) => {
   }
   activeVideo = videoId
   activeTitle = videoId
-  seen.clear()
   setStatus("loading")
   const client = createLiveChatClient({ base: relay, getOffsetMs: () => playbackMs() })
   stop = () => {
@@ -228,7 +236,7 @@ const startLive = async (videoId: string, relay: string, startSeconds = 0) => {
     onSeek: () => {
       overlay.clear()
       list.clear()
-      seen.clear()
+      resetBatches()
       client.refresh()
       rememberActiveHistory()
     },
@@ -275,6 +283,7 @@ const startLive = async (videoId: string, relay: string, startSeconds = 0) => {
     document.removeEventListener("visibilitychange", onVisibility)
     rememberActiveHistory()
     client.stop()
+    resetBatches()
     overlay.detach()
     unmountCtl()
     list.clear()
