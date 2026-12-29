@@ -82,6 +82,11 @@
     );
   }
 
+  // Theater and fullscreen reserve a slot separately from the chat frame.
+  // Leave it in place when another panel needs it.
+  const FULL_BLEED_CHAT = "ytd-watch-flexy[full-bleed-player][live-chat-present-and-expanded]" +
+    ":not([engagement-panel-expanded], [playlist-panel-expanded])";
+
   function ensureRuntimeStyles(doc = document) {
     if (doc.getElementById("syc-runtime-styles")) return;
     const style = doc.createElement("style");
@@ -176,6 +181,12 @@
         opacity: 0 !important;
         pointer-events: none !important;
         clip-path: inset(50%) !important;
+      }
+      html.syc-hide-default-chat ${FULL_BLEED_CHAT} #panels-full-bleed-container {
+        width: 0 !important;
+      }
+      html.syc-hide-default-chat ${FULL_BLEED_CHAT}[fixed-panels] #columns {
+        padding-inline-end: 0 !important;
       }
     `;
     (doc.head || doc.documentElement).appendChild(style);
@@ -304,10 +315,12 @@
   }
 
   function applyDefaultChatSuppression(settings) {
-    document.documentElement.classList.toggle(
-      "syc-hide-default-chat",
-      Boolean(settings.enabled && settings.hideDefaultChat)
-    );
+    const hide = Boolean(settings.enabled && settings.hideDefaultChat);
+    const classes = document.documentElement.classList;
+    if (classes.contains("syc-hide-default-chat") === hide) return;
+    classes.toggle("syc-hide-default-chat", hide);
+    // YouTube keeps inline sizes on the video and controls until a resize.
+    if (document.querySelector(FULL_BLEED_CHAT)) window.dispatchEvent(new Event("resize"));
   }
 
   // The danmaku engine runs in stage.html, an extension-origin frame laid over
@@ -832,7 +845,7 @@
       pipButton?.remove();
       overlay.detach();
       chatSource.remove();
-      document.documentElement.classList.remove("syc-hide-default-chat");
+      applyDefaultChatSuppression({ enabled: false });
       document.getElementById("syc-runtime-styles")?.remove();
       document.getElementById("syc-layer-css")?.remove();
     };

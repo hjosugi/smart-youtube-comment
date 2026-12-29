@@ -9,6 +9,7 @@
 //   6. the right-click menu pins a comment, dragging moves it, and "hide user"
 //      removes the author's comments and saves them to the NG list (input is
 //      forwarded from the player to the stage, which takes no pointer events)
+//   6c. hiding YouTube chat gives the player its width back while messages keep arriving
 //   7. picture-in-picture moves the video and a stage into the PiP window,
 //      and closing it puts both back
 //   8. the "canvas" renderer setting swaps the stage to the canvas engine and
@@ -90,14 +91,30 @@ const watchHtml = `<!doctype html>
 <html>
   <head><title>Fake YouTube Watch</title></head>
   <body style="margin:0;background:#111;color:#fff">
-    <div class="html5-video-player" style="position:relative;width:640px;height:360px;background:#000">
-      <div class="ytp-right-controls"></div>
-    </div>
-    <ytd-watch-flexy>
-      <div id="chat">
-        <iframe src="https://www.youtube.com/live_chat?v=${FAKE_VIDEO_ID}"></iframe>
+    <!-- A subtitle list occupies the left 380px of the watch page. -->
+    <ytd-watch-flexy theater full-bleed-player fixed-panels live-chat-present-and-expanded
+                     style="display:block;margin-left:380px">
+      <div id="full-bleed-container" style="display:flex">
+        <div class="html5-video-player" style="position:relative;flex:1;min-width:0;height:360px;background:#000">
+          <div class="ytp-right-controls"></div>
+        </div>
+        <div id="panels-full-bleed-container" style="width:402px"></div>
+      </div>
+      <div id="columns" style="padding-right:402px">
+        <ytd-live-chat-frame id="chat">
+          <iframe src="https://www.youtube.com/live_chat?v=${FAKE_VIDEO_ID}"></iframe>
+        </ytd-live-chat-frame>
       </div>
     </ytd-watch-flexy>
+    <script>
+      // Like YouTube, size the controls on resize, independently of the flex layout.
+      const player = document.querySelector(".html5-video-player")
+      const resize = () => {
+        document.querySelector(".ytp-right-controls").style.width = player.clientWidth + "px"
+      }
+      window.addEventListener("resize", resize)
+      resize()
+    </script>
   </body>
 </html>`
 
@@ -193,6 +210,7 @@ async function main() {
   // player, extract chat from the iframe, route through the background worker and
   // the stage, and paint at least one danmaku sprite.
   const watch = await context.newPage()
+  await watch.setViewportSize({ width: 1477, height: 928 })
   await watch.goto(FAKE_WATCH_URL, { waitUntil: "load" })
   await watch.waitForSelector(".syc-danmaku-canvas", { timeout: 10000 })
   const painted = await stagePainted(watch, 10000).catch(() => false)
@@ -240,6 +258,7 @@ async function main() {
   let dragged = false
   let hidden = false
   let sealed = false
+  let chatLayout = false
   let continuous = false
   let pip = false
   let canvasPainted = false
@@ -320,6 +339,36 @@ async function main() {
     sealed = (await stageFrame.evaluate(() => globalThis.__sycClears)) === 0
     console.log(`stage ignores page scripts=${sealed}`)
 
+    // 6c. Theater mode reserves a separate slot for the fixed chat. The next
+    // batch must still arrive through the original frame while it is hidden.
+    const hideChat = page.locator('.row[data-key="hideDefaultChat"] input')
+    const layoutMatches = chatHidden => watch.evaluate(hide => {
+      const slot = hide ? 0 : 402
+      const width = document.documentElement.clientWidth - 380 - slot
+      const elements = [".html5-video-player", ".ytp-right-controls", ".syc-danmaku-canvas"]
+      return elements.every(s => {
+        const rect = document.querySelector(s).getBoundingClientRect()
+        return rect.left === 380 && rect.width === width
+      }) &&
+        document.querySelector("#panels-full-bleed-container").clientWidth === slot &&
+        getComputedStyle(document.querySelector("#columns")).paddingRight === slot + "px" &&
+        getComputedStyle(document.querySelector("#chat")).opacity === (hide ? "0" : "1")
+    }, chatHidden)
+    await hideChat.check()
+    await watch.waitForSelector("html.syc-hide-default-chat", { state: "attached" })
+    const expanded = await layoutMatches(true)
+    const otherPanels = await watch.evaluate(() => {
+      const flexy = document.querySelector("ytd-watch-flexy")
+      const slot = document.querySelector("#panels-full-bleed-container")
+      return ["engagement-panel-expanded", "playlist-panel-expanded"].every(attribute => {
+        flexy.setAttribute(attribute, "")
+        const preserved = slot.clientWidth === 402 &&
+          getComputedStyle(document.querySelector("#columns")).paddingRight === "402px"
+        flexy.removeAttribute(attribute)
+        return preserved
+      })
+    })
+
     // A chat list can be replaced without reloading its frame. Add one
     // complete batch and one message whose text is populated in a later task.
     const chat = watch.frames().find(frame => frame.url().includes("/live_chat?"))
@@ -355,6 +404,12 @@ async function main() {
     await waitUntil(() => stageFrame.evaluate(() => globalThis.__sycOverlay.active.length === 0), 1500)
     continuous = elapsed < 1500 && batch.length === 13 && batch.every((text, i) => text === "burst " + i) && kept
     console.log(`replaced chat list: ${batch.length}/13 in ${elapsed} ms, kept across player updates=${kept}, cleared on video change`)
+
+    await hideChat.uncheck()
+    await watch.waitForSelector("html.syc-hide-default-chat", { state: "detached" })
+    const restored = await layoutMatches(false)
+    chatLayout = expanded && otherPanels && restored
+    console.log(`hide chat: expanded=${expanded} other panels preserved=${otherPanels} restored=${restored}`)
 
     // 7. Picture-in-picture (only where the browser has Document PiP).
     const hasPip = await watch.evaluate(() => "documentPictureInPicture" in window)
@@ -503,6 +558,7 @@ async function main() {
     dragged &&
     hidden &&
     sealed &&
+    chatLayout &&
     continuous &&
     pip &&
     defaultRenderer === "compositor" &&
@@ -512,7 +568,7 @@ async function main() {
   console.log(
     ok
       ? `PASS ✅  extension loads + settings persist + overlay/chat render (opacity=${shown})`
-      : `FAIL ❌  expected opacity 40, painted transparent overlay, pin, drag and hide; stored=${stored?.opacity}, shown=${shown}, painted=${painted}, transparent=${transparent}, pinned=${pinned}, dragged=${dragged}, hidden=${hidden}, sealed=${sealed}, pip=${pip}, renderer=${defaultRenderer}, canvasPainted=${canvasPainted}, spaStarted=${spaStarted}, debug=${JSON.stringify(renderDebug)}`,
+      : `FAIL ❌  expected opacity 40, painted transparent overlay, pin, drag and hide; stored=${stored?.opacity}, shown=${shown}, painted=${painted}, transparent=${transparent}, pinned=${pinned}, dragged=${dragged}, hidden=${hidden}, sealed=${sealed}, chatLayout=${chatLayout}, pip=${pip}, renderer=${defaultRenderer}, canvasPainted=${canvasPainted}, spaStarted=${spaStarted}, debug=${JSON.stringify(renderDebug)}`,
   )
   process.exit(ok ? 0 : 1)
 }
