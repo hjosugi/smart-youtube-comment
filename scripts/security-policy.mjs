@@ -1,4 +1,4 @@
-const allowedLifecyclePackages = new Set(["esbuild", "sharp", "workerd"])
+const allowedLifecyclePackages = new Set(["esbuild", "fsevents", "sharp", "workerd"])
 
 export function packageNameFromLockPath(path) {
   const marker = "node_modules/"
@@ -11,8 +11,10 @@ export function packageNameFromLockPath(path) {
 
 export function lifecycleScriptPolicy(path, metadata) {
   if (!metadata?.hasInstallScript) return "none"
-  if (metadata.optional) return "warn"
 
+  // A reviewed development tool leaves nothing to act on, so it is not a warning.
   const packageName = packageNameFromLockPath(path)
-  return metadata.dev && allowedLifecyclePackages.has(packageName) ? "warn" : "fail"
+  if (metadata.dev && allowedLifecyclePackages.has(packageName)) return "none"
+
+  return metadata.optional ? "warn" : "fail"
 }

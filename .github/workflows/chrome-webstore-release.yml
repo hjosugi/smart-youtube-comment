@@ -195,6 +195,9 @@ jobs:
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@v8
+        env:
+          # The action itself calls Buffer(): actions/download-artifact#484.
+          NODE_OPTIONS: --no-deprecation
         with:
           name: chrome-extension-release
           path: .release

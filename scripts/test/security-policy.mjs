@@ -17,7 +17,15 @@ assert.equal(
     dev: true,
     hasInstallScript: true,
   }),
-  "warn",
+  "none",
+)
+assert.equal(
+  lifecycleScriptPolicy("node_modules/fsevents", {
+    dev: true,
+    optional: true,
+    hasInstallScript: true,
+  }),
+  "none",
 )
 assert.equal(lifecycleScriptPolicy("node_modules/esbuild", { hasInstallScript: true }), "fail")
 assert.equal(
@@ -29,4 +37,4 @@ assert.equal(
   "warn",
 )
 
-console.log("security policy tests ok (8 assertions)")
+console.log("security policy tests ok (9 assertions)")
